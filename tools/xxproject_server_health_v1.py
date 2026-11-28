@@ -466,10 +466,16 @@ MANAGED_TIMERS = (
 )
 
 
-def _check_systemd_units(release_dir: Path | None, *, include_execution: bool = False) -> dict[str, Any]:
+def _check_systemd_units(
+    release_dir: Path | None,
+    *,
+    include_execution: bool = False,
+    expected_exec_mode: str = "SHADOW_ONLY",
+) -> dict[str, Any]:
     if os.name == "nt":
         return {"ok": True, "skipped": "windows"}
     expected_release = release_dir.resolve() if release_dir and release_dir.exists() else None
+    is_live_mode = str(expected_exec_mode or "SHADOW_ONLY").strip().upper() in {"LIVE", "MAINNET"}
     daemons: dict[str, Any] = {}
     timers: dict[str, str] = {}
     failures: list[str] = []
@@ -507,6 +513,10 @@ def _check_systemd_units(release_dir: Path | None, *, include_execution: bool = 
         res = subprocess.run(["systemctl", "is-active", timer], capture_output=True, text=True, check=False)
         status = res.stdout.strip() or "unknown"
         timers[timer] = status
+        if is_live_mode and timer == "astra-player-settle.timer":
+            if status == "active":
+                failures.append(f"shadow_timer_still_active:{timer}")
+            continue
         if status != "active":
             failures.append(f"timer_inactive:{timer}:{status}")
     return {
@@ -760,7 +770,11 @@ def run_health_check(
     if release_dir is not None and (require_release_manifest or (release_dir / "RELEASE_MANIFEST.json").exists()):
         checks["release_manifest"] = check_release_manifest(release_dir)
     if require_systemd and not skip_systemd:
-        checks["systemd_units"] = _check_systemd_units(release_dir, include_execution=bool(exec_path_eff is not None))
+        checks["systemd_units"] = _check_systemd_units(
+            release_dir,
+            include_execution=bool(exec_path_eff is not None),
+            expected_exec_mode=expected_exec_mode or "SHADOW_ONLY",
+        )
 
     ok = all(item.get("ok") is True for item in checks.values())
     return {

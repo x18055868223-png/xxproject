@@ -1186,6 +1186,13 @@ def _is_verified_revoke_event(ev: Mapping[str, Any]) -> bool:
     return True
 
 
+def _path_exists_safe(path: Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:
+        return True
+
+
 def _scan_episode_events(ev_dir: Path | None) -> dict[str, Any]:
     """Scan one episode's events/ directory via os.scandir with per-file & permission isolation (never fails open on EACCES)."""
     revoked = False
@@ -1195,6 +1202,7 @@ def _scan_episode_events(ev_dir: Path | None) -> dict[str, Any]:
     unverified_rev_act: str | None = None
     cond_triggered = False
     cond_triggered_at: int | None = None
+    shadow_exited = False
     latest_valid_review_ts = 0
     latest_fail_ts = 0
     entry_revalidations: list[tuple[int, str, Mapping[str, Any]]] = []
@@ -1268,6 +1276,8 @@ def _scan_episode_events(ev_dir: Path | None) -> dict[str, Any]:
                         or 0
                     )
                     latest_fail_ts = max(latest_fail_ts, fail_ts)
+                elif kind == "SHADOW_EXITED":
+                    shadow_exited = True
                 elif kind == "ENTRY_REVALIDATED":
                     rbody = ev.get("body")
                     if not isinstance(rbody, Mapping):
@@ -1310,6 +1320,7 @@ def _scan_episode_events(ev_dir: Path | None) -> dict[str, Any]:
         "condition_triggered": cond_triggered,
         "condition_triggered_at_ms": cond_triggered_at,
         "hold_review_llm_unavailable": hold_llm_unavail,
+        "shadow_exited": shadow_exited,
         "entry_revalidations": entry_revalidations,
         "events_readable": events_readable,
         "read_error": read_error,
@@ -1327,6 +1338,7 @@ def _degraded_contract_from_events(
     decided_at_ms: int = 0,
     link_recorded_at_ms: int = 0,
     link_state: str = "UNREADABLE",
+    shadow_terminal_excluded: bool = False,
 ) -> P5DecisionContract:
     try:
         ev_info = _scan_episode_events(ev_dir)
@@ -1339,6 +1351,7 @@ def _degraded_contract_from_events(
             "condition_triggered": False,
             "condition_triggered_at_ms": None,
             "hold_review_llm_unavailable": False,
+            "shadow_exited": False,
             "entry_revalidations": [],
             "events_readable": False,
             "read_error": f"events_scan_failed:{exc}",
@@ -1369,6 +1382,7 @@ def _degraded_contract_from_events(
         condition_triggered=bool(ev_info["condition_triggered"]),
         condition_triggered_at_ms=ev_info["condition_triggered_at_ms"],
         hold_review_llm_unavailable=bool(ev_info["hold_review_llm_unavailable"]),
+        shadow_terminal_excluded=bool(shadow_terminal_excluded or ev_info.get("shadow_exited")),
         facts_readable=False,
         read_error=ev_info["read_error"] or reason,
     )
@@ -1406,6 +1420,10 @@ def _parse_single_hand_contract(
     origin_ep_id = str(origin.get("dossier_episode_id") or (ep_dir_hint.name if ep_dir_hint is not None else ""))
     episodes_dir = dossier_dir / "episodes"
     ep_dir = ep_dir_hint
+    hand_shadow_terminal = bool(
+        _path_exists_safe(hand_dir / "tracking" / "shadow_exit.json")
+        or _path_exists_safe(hand_dir / "tracking" / "terminal.json")
+    )
     try:
         if ep_dir is None and origin_ep_id and episodes_dir.is_dir():
             cand_ep = episodes_dir / origin_ep_id
@@ -1432,6 +1450,7 @@ def _parse_single_hand_contract(
             decided_at_ms=link_recorded_at_ms or 0,
             link_recorded_at_ms=link_recorded_at_ms or 0,
             link_state=link_state,
+            shadow_terminal_excluded=hand_shadow_terminal,
         )
         return deg, {"hold_review_llm_unavailable": deg.hold_review_llm_unavailable, "shadow_exit_snapshot": None}
 
@@ -1446,6 +1465,7 @@ def _parse_single_hand_contract(
             decided_at_ms=link_recorded_at_ms or 0,
             link_recorded_at_ms=link_recorded_at_ms or 0,
             link_state=link_state,
+            shadow_terminal_excluded=hand_shadow_terminal,
         )
         return deg, {"hold_review_llm_unavailable": deg.hold_review_llm_unavailable, "shadow_exit_snapshot": None}
 
@@ -1577,6 +1597,7 @@ def _parse_single_hand_contract(
         entry_revalidated_at_ms=best_reval_ts,
         entry_revalidated_hand_id=best_reval_hand_id,
         entry_revalidated_contract_hash=best_reval_chash,
+        shadow_terminal_excluded=bool(hand_shadow_terminal or ev_info.get("shadow_exited")),
         facts_readable=bool(ev_info["events_readable"]),
         read_error=ev_info["read_error"],
     )
@@ -1691,6 +1712,121 @@ def scan_p5_dossier_root(dossier_root: Path | None) -> tuple[dict[str, P5Decisio
     return out, aux
 
 
+def derive_actual_exit_reason(ep: EpisodeState, ledger: Mapping[str, Any]) -> str | None:
+    """Derive human/cockpit-readable actual exit reason for settled or exit-latched episodes."""
+    if not ep.cashflow_settled and not ep.exit_latched and ep.terminal_outcome is None:
+        return None
+    entry_blk = ledger.get("entry") or {}
+    trades = ledger.get("trades") or []
+    ep_filled = D(entry_blk.get("ep_filled_btc") or 0)
+    es_filled = D(entry_blk.get("es_filled_btc") or 0)
+    tp_filled = any(str(t.get("purpose") or "") == "TP" for t in trades)
+
+    if (
+        ep.terminal_outcome == "ABORTED_ZERO_FILL"
+        or (ep.cashflow_settled and ep_filled == ZERO and es_filled == ZERO)
+        or (ep.entry_closure_reason and ep.entry_closure_reason.startswith("ABORTED_ZERO_FILL"))
+    ):
+        return "ENTRY_ABORTED_ZERO_FILL"
+    if ep.exit_latch_reason == "AI_REVOKE":
+        return "AI_REVOKE_EXIT"
+    if ep.operator_exit_all or ep.exit_latch_reason == "OPERATOR_EXIT_ALL":
+        return "OPERATOR_EXIT_ALL"
+    if ep.exit_latch_reason == "NAKED_SHORT_BREACH":
+        return "NAKED_SHORT_BREACH_EXIT"
+    if (
+        (ep.entry_closure_reason and ep.entry_closure_reason.startswith("LONG_ONLY_ABORT"))
+        or (ep.cashflow_settled and ep_filled > ZERO and es_filled == ZERO)
+    ):
+        return "LONG_ONLY_ABORT_EXIT"
+    if ep.terminal_outcome == "EARLY_FLAT_SETTLED" or (
+        ep.cashflow_settled and tp_filled and ep.terminal_outcome != "EXPIRY_SETTLED"
+    ):
+        return "TP_FILLED_EARLY_EXIT"
+    if ep.terminal_outcome == "EXPIRY_SETTLED" and tp_filled:
+        return "TP_FILLED_AND_EXPIRY_SETTLED"
+    if ep.cashflow_settled:
+        return "NATURAL_EXPIRY_SETTLED"
+    return f"{ep.exit_latch_reason}_EXIT" if ep.exit_latch_reason else None
+
+
+def _serialize_commands(cmds: Sequence[ExecCommand]) -> list[dict[str, Any]]:
+    return [
+        {
+            "cmd_id": c.cmd_id,
+            "purpose": c.purpose,
+            "label": c.label,
+            "status": c.status.value,
+            "instrument_name": c.instrument_name,
+            "direction": c.direction,
+            "amount": dec_str(c.amount),
+            "filled_amount": dec_str(c.filled_amount),
+            "limit_price": dec_str(c.limit_price),
+            "time_in_force": c.time_in_force,
+            "venue_order_id": c.venue_order_id,
+            "last_error": c.last_error,
+            "created_at_ms": c.created_at_ms,
+            "updated_at_ms": c.updated_at_ms,
+        }
+        for c in cmds
+    ]
+
+
+def _build_settled_summary(
+    ep_hist: EpisodeState,
+    hist_ledger: Mapping[str, Any],
+    *,
+    mode: str,
+    updated_at_ms: int,
+) -> dict[str, Any]:
+    entry_blk = hist_ledger["entry"]
+    acct_blk = hist_ledger["accounting"]
+    ep_filled_str = entry_blk["ep_filled_btc"]
+    es_filled_str = entry_blk["es_filled_btc"]
+    return {
+        "episode_id": ep_hist.episode_id,
+        "hand_id": ep_hist.hand_id,
+        "dossier_id": ep_hist.dossier_id,
+        "p5_episode_id": ep_hist.p5_episode_id,
+        "env": ep_hist.env,
+        "mode": mode,
+        "side": ep_hist.side,
+        "short_instrument": ep_hist.short_instrument,
+        "long_instrument": ep_hist.long_instrument,
+        "short_strike_usd": dec_str(ep_hist.short_strike_usd),
+        "long_strike_usd": dec_str(ep_hist.long_strike_usd),
+        "expiry_ms": ep_hist.expiry_ms,
+        "created_at_ms": ep_hist.created_at_ms,
+        "decided_at_ms": ep_hist.decided_at_ms,
+        "entry_started_at_ms": ep_hist.entry_started_at_ms,
+        "entry_closed_at_ms": ep_hist.entry_closed_at_ms,
+        "exit_started_at_ms": ep_hist.exit_started_at_ms,
+        "updated_at_ms": int(updated_at_ms),
+        "phase": ep_hist.phase.value,
+        "terminal_outcome": ep_hist.terminal_outcome,
+        "actual_exit_reason": derive_actual_exit_reason(ep_hist, hist_ledger),
+        "exit_latch_reason": ep_hist.exit_latch_reason,
+        "entry_closure_reason": ep_hist.entry_closure_reason,
+        "ep_filled_btc": ep_filled_str,
+        "es_filled_btc": es_filled_str,
+        "has_real_fill": bool(D(ep_filled_str) > ZERO or D(es_filled_str) > ZERO),
+        "matched_qty_btc": dec_str(ep_hist.matched_qty_btc),
+        "matched_net_credit_btc": dec_str(ep_hist.matched_net_credit_btc),
+        "unmatched_prot_qty_btc": dec_str(ep_hist.unmatched_prot_qty_btc),
+        "unmatched_prot_cost_btc": dec_str(ep_hist.unmatched_prot_cost_btc),
+        "realized_pnl_btc": acct_blk["episode_total_realized_pnl_btc"],
+        "realized_closed_pnl_btc": acct_blk["realized_closed_pnl_btc"],
+        "settlement_pnl_btc": acct_blk["settlement_pnl_btc"],
+        "actual_fees_btc": acct_blk["actual_fees_btc"],
+        "cashflow_btc": acct_blk["cashflow_btc"],
+        "trades_missing_tx_log_count": len(acct_blk["trades_missing_tx_log"]),
+        "short_liability_cleared": ep_hist.short_liability_cleared,
+        "inventory_cleared": ep_hist.inventory_cleared,
+        "cashflow_settled": ep_hist.cashflow_settled,
+        "entry_spot_usd": dec_str(ep_hist.entry_spot_usd),
+    }
+
+
 class ExecutionCoordinator:
     """Single-writer orchestrator coordinating exchange facts, policy decisions, SQLite & read-only cockpit status."""
 
@@ -1750,6 +1886,8 @@ class ExecutionCoordinator:
         self._backoff_step: int = 0
         self._last_venue_poll_ms: int = 0
         self._last_tick_duration_ms: int | None = None
+        self._last_step_notes: list[str] = []
+        self._settled_ledger_sig: tuple[int, int, str] | None = None
 
     def _should_abort_reads(self) -> bool:
         return self._control_interrupt.is_set() or self._pending_control_ops > 0
@@ -1854,13 +1992,14 @@ class ExecutionCoordinator:
         if self.writes_permitted_by_mode():
             self._check_dcod_for_mode(int(now_ms if now_ms is not None else time.time() * 1000), startup=True)
 
+        t_init = int(now_ms if now_ms is not None else time.time() * 1000)
         if (
             initial_entry_armed is not None
             or initial_budget_cap_btc is not None
             or initial_max_qty_btc is not None
             or reset_grant_baseline
         ):
-            t_now = int(now_ms if now_ms is not None else time.time() * 1000)
+            t_now = t_init
             cur_auth = self.store.get_capital_auth()
             want_armed = cur_auth.entry_armed if initial_entry_armed is None else bool(initial_entry_armed)
             # K-W3: never silently override a persisted operator disarm / EXIT_ALL on restart unless reset_grant_baseline=True.
@@ -1903,6 +2042,7 @@ class ExecutionCoordinator:
                             note=f"disarmed_on_startup_error:{exc}",
                             now_ms=t_now,
                         )
+        self._emit_settled_ledger_if_needed(now_ms=t_init)
 
     def recommended_poll_ms(self, ep: EpisodeState | None, cmds: Sequence[ExecCommand]) -> int:
         if ep is None or ep.cashflow_settled:
@@ -2422,7 +2562,23 @@ class ExecutionCoordinator:
         for p5c in candidates:
             if p5c.decision != "Accept":
                 continue
-            if self.store.has_consumed_hand(p5c.hand_id):
+            cand_chash = compute_contract_hash(
+                dossier_id=p5c.dossier_id,
+                hand_id=p5c.hand_id,
+                p5_episode_id=p5c.episode_id,
+                decision_sha256=p5c.decision_sha256,
+                condition_sha256=p5c.condition_sha256,
+                short_instrument=p5c.short_instrument,
+                long_instrument=p5c.long_instrument,
+                expiry_ms=p5c.expiry_ms,
+            )
+            if self.store.has_consumed_decision(
+                hand_id=p5c.hand_id,
+                p5_episode_id=p5c.episode_id,
+                contract_hash=cand_chash,
+                decision_id=p5c.decision_id,
+                decision_sha256=p5c.decision_sha256,
+            ):
                 continue
             pre_perm = check_new_exposure_permission(
                 purpose="ADMIT",
@@ -2595,6 +2751,8 @@ class ExecutionCoordinator:
                 contract_hash=chash,
                 phase=LifecyclePhase.ENTRY,
                 created_at_ms=t_post,
+                decision_id=p5c_post.decision_id,
+                decision_sha256=p5c_post.decision_sha256,
                 auth_epoch=auth_post.auth_epoch,
                 target_qty_btc=qty,
                 min_net_credit_per_btc=self.config.min_net_credit_per_btc,
@@ -2682,6 +2840,7 @@ class ExecutionCoordinator:
                 prefetched_facts = admitted_facts
             else:
                 # Spec 5.2 (Fixing D-9): IDLE polls account/positions ONLY — NEVER polls expired option books!
+                self._last_step_notes = []
                 facts = (
                     admitted_facts
                     if admitted_facts is not None
@@ -2790,6 +2949,7 @@ class ExecutionCoordinator:
                 foreign_event_uids=foreign_uids,
                 foreign_order_ids=foreign_oids,
             )
+            self._last_step_notes = list(res.notes)
             for cid, (nst, nf, noid) in res.command_resolutions.items():
                 self.store.update_command_state(cid, status=nst, filled_amount=nf, venue_order_id=noid, now_ms=t_now)
             self.store.apply_episode_patch(ep.episode_id, res.episode_patch, now_ms=t_now)
@@ -2829,6 +2989,8 @@ class ExecutionCoordinator:
 
         writes_off, writes_off_reason = self.store.writes_disabled()
         ep_show = self.store.get_active_episode() or self.store.get_latest_episode()
+        if ep_show is None or ep_show.cashflow_settled:
+            self._last_step_notes = []
         self._last_tick_duration_ms = int((time.monotonic() - tick_start_mono) * 1000)
         return self._emit_status(
             ep_show,
@@ -2923,25 +3085,7 @@ class ExecutionCoordinator:
 
         if active_ep is not None:
             cmds = cmds_for_poll
-            all_cmds_json = [
-                {
-                    "cmd_id": c.cmd_id,
-                    "purpose": c.purpose,
-                    "label": c.label,
-                    "status": c.status.value,
-                    "instrument_name": c.instrument_name,
-                    "direction": c.direction,
-                    "amount": dec_str(c.amount),
-                    "filled_amount": dec_str(c.filled_amount),
-                    "limit_price": dec_str(c.limit_price),
-                    "time_in_force": c.time_in_force,
-                    "venue_order_id": c.venue_order_id,
-                    "last_error": c.last_error,
-                    "created_at_ms": c.created_at_ms,
-                    "updated_at_ms": c.updated_at_ms,
-                }
-                for c in cmds
-            ]
+            all_cmds_json = _serialize_commands(cmds)
             open_or_unk = [x for x, c in zip(all_cmds_json, cmds) if c.is_open_or_unknown]
 
             short_pos = (
@@ -2996,6 +3140,8 @@ class ExecutionCoordinator:
                 "hand_id": ep.hand_id,
                 "dossier_id": ep.dossier_id,
                 "p5_episode_id": ep.p5_episode_id,
+                "mode": self.mode,
+                "env": ep.env,
                 "side": ep.side,
                 "short_instrument": ep.short_instrument,
                 "long_instrument": ep.long_instrument,
@@ -3060,6 +3206,13 @@ class ExecutionCoordinator:
                 "commands": all_cmds_json,
                 "open_or_unknown_commands": open_or_unk,
                 "observations": ledger["observations"],
+                "ep_filled_btc": ledger["entry"]["ep_filled_btc"],
+                "es_filled_btc": ledger["entry"]["es_filled_btc"],
+                "has_real_fill": bool(
+                    D(ledger["entry"]["ep_filled_btc"]) > ZERO or D(ledger["entry"]["es_filled_btc"]) > ZERO
+                ),
+                "actual_exit_reason": derive_actual_exit_reason(ep, ledger),
+                "step_notes": list(self._last_step_notes),
                 "alerts": list(ep.alerts),
                 "ledger": ledger,
                 "shadow_counterfactual": shadow_sx,
@@ -3151,41 +3304,16 @@ class ExecutionCoordinator:
                 "candidate_min_cash_fixed_floor_applied": apply_fixed,
             }
 
-        settled_rows = self.store.conn.execute(
-            """
-            SELECT episode_id, hand_id, dossier_id, side, short_instrument, long_instrument,
-                   phase, terminal_outcome, matched_qty_btc, matched_net_credit_btc,
-                   short_liability_cleared, inventory_cleared, cashflow_settled, updated_at_ms
-            FROM episodes
-            WHERE cashflow_settled=1
-            ORDER BY updated_at_ms DESC
-            LIMIT 5
-            """
-        ).fetchall()
-        history = []
-        for r in settled_rows:
-            ep_hist_id = str(r["episode_id"])
-            hist_ledger = self.store.rebuild_episode_ledger(ep_hist_id)
-            history.append(
-                {
-                    "episode_id": ep_hist_id,
-                    "hand_id": r["hand_id"],
-                    "dossier_id": r["dossier_id"],
-                    "side": r["side"],
-                    "short_instrument": r["short_instrument"],
-                    "long_instrument": r["long_instrument"],
-                    "phase": r["phase"],
-                    "terminal_outcome": r["terminal_outcome"],
-                    "matched_qty_btc": r["matched_qty_btc"],
-                    "matched_net_credit_btc": r["matched_net_credit_btc"],
-                    "realized_pnl_btc": hist_ledger["accounting"]["episode_total_realized_pnl_btc"],
-                    "actual_fees_btc": hist_ledger["accounting"]["actual_fees_btc"],
-                    "short_liability_cleared": bool(r["short_liability_cleared"]),
-                    "inventory_cleared": bool(r["inventory_cleared"]),
-                    "cashflow_settled": bool(r["cashflow_settled"]),
-                    "updated_at_ms": int(r["updated_at_ms"]),
-                }
-            )
+        settled_pairs = self.store.list_settled_episodes_with_updated_at(limit=200)
+        history: list[dict[str, Any]] = []
+        ledgers_by_id: dict[str, dict[str, Any]] = {}
+        summaries_by_id: dict[str, dict[str, Any]] = {}
+        for ep_hist, upd_ms in settled_pairs:
+            hist_ledger = self.store.rebuild_episode_ledger(ep_hist.episode_id)
+            summary = _build_settled_summary(ep_hist, hist_ledger, mode=self.mode, updated_at_ms=upd_ms)
+            history.append(summary)
+            ledgers_by_id[ep_hist.episode_id] = hist_ledger
+            summaries_by_id[ep_hist.episode_id] = summary
 
         rpc_rtt = self.adapter.last_rpc_rtt_ms if isinstance(self.adapter, DeribitRestAdapter) else None
         effective_last_err = self._last_error or self._dcod_error or (
@@ -3215,6 +3343,11 @@ class ExecutionCoordinator:
             ),
             "last_error": effective_last_err,
             "subaccount_id": self.subaccount_id,
+            "slot_occupancy": {
+                "active_count": 1 if active_block else 0,
+                "max_active": self.config.max_active_episodes,
+                "occupied": bool(active_block),
+            },
             "capital_policy": {
                 "entry_armed": auth.entry_armed,
                 "entry_paused": (not auth.entry_armed) or (not writes_en),
@@ -3240,7 +3373,55 @@ class ExecutionCoordinator:
             "history_episodes": history,
         }
         _atomic_write_json(self.status_path, payload, mode=0o644)
+        self._emit_settled_ledger_if_needed(
+            now_ms=now_ms,
+            settled_pairs=settled_pairs,
+            ledgers_by_id=ledgers_by_id,
+            summaries_by_id=summaries_by_id,
+        )
         return payload
+
+    def _emit_settled_ledger_if_needed(
+        self,
+        *,
+        now_ms: int,
+        settled_pairs: list[tuple[EpisodeState, int]] | None = None,
+        ledgers_by_id: Mapping[str, dict[str, Any]] | None = None,
+        summaries_by_id: Mapping[str, dict[str, Any]] | None = None,
+    ) -> None:
+        if settled_pairs is None:
+            settled_pairs = self.store.list_settled_episodes_with_updated_at(limit=200)
+        sig = (
+            len(settled_pairs),
+            max((u for _, u in settled_pairs), default=0),
+            settled_pairs[0][0].episode_id if settled_pairs else "",
+        )
+        settled_path = self.status_path.parent / "settled_ledger.json"
+        if self._settled_ledger_sig == sig and settled_path.exists():
+            return
+        episodes_out: list[dict[str, Any]] = []
+        for ep_hist, upd_ms in settled_pairs:
+            hist_ledger = (
+                dict(ledgers_by_id[ep_hist.episode_id])
+                if ledgers_by_id and ep_hist.episode_id in ledgers_by_id
+                else self.store.rebuild_episode_ledger(ep_hist.episode_id)
+            )
+            summary = (
+                dict(summaries_by_id[ep_hist.episode_id])
+                if summaries_by_id and ep_hist.episode_id in summaries_by_id
+                else _build_settled_summary(ep_hist, hist_ledger, mode=self.mode, updated_at_ms=upd_ms)
+            )
+            summary["ledger"] = hist_ledger
+            summary["commands"] = _serialize_commands(self.store.get_commands(ep_hist.episode_id))
+            episodes_out.append(summary)
+        settled_payload = {
+            "schema": "astra_exec_settled_ledger@1.0.0",
+            "mode": self.mode,
+            "generated_at_ms": now_ms,
+            "episodes": episodes_out,
+        }
+        _atomic_write_json(settled_path, settled_payload, mode=0o644)
+        self._settled_ledger_sig = sig
 
     # ------------------------------------------------------------------
     # Backend Admin / Local Socket Control Operations (No Frontend Control Surface)
@@ -3304,14 +3485,34 @@ class ExecutionCoordinator:
                 and (active is None or active.cashflow_settled)
                 and (len(facts.open_orders) == 0)
             )
+            writes_en = self.writes_permitted_by_mode()
+            health_val = (
+                "WRITE_DISABLED"
+                if not writes_en
+                else ("DEGRADED" if (self._last_error or self._dcod_error) else "OK")
+            )
+            open_or_unk_json = [
+                {
+                    "cmd_id": c.cmd_id,
+                    "purpose": c.purpose,
+                    "status": c.status.value,
+                    "instrument_name": c.instrument_name,
+                    "venue_order_id": c.venue_order_id,
+                }
+                for c in open_or_unk
+            ]
             return {
                 "ok": True,
                 "mode": self.mode,
+                "health": health_val,
+                "writes_enabled": writes_en,
+                "stale": False,
                 "server_time_ms": facts.server_time_ms,
                 "facts_asof_ms": facts.asof_ms,
                 "open_positions_count": open_pos_cnt,
                 "open_orders_count": len(facts.open_orders),
                 "active_or_unknown_commands_count": len(open_or_unk),
+                "open_or_unknown_commands": open_or_unk_json,
                 "active_unsettled_episode": active.episode_id if active else None,
                 "safe_for_deploy": safe,
             }
@@ -3379,7 +3580,8 @@ class ExecutionCoordinator:
                     if facts is None or facts.api_error is not None:
                         raise ValueError("venue_facts_unavailable_for_capital_authorization")
                     bal = facts.balance_btc if facts.balance_btc is not None else facts.equity_btc
-                    if facts.available_funds_btc < new_cap or bal < new_cap:
+                    avail_too_low = (self.store.get_active_episode() is None) and (facts.available_funds_btc < new_cap)
+                    if avail_too_low or bal < new_cap:
                         raise ValueError(
                             f"subaccount_funds_below_budget_cap:avail={dec_str(facts.available_funds_btc)}:bal={dec_str(bal)}<{dec_str(new_cap)}"
                         )
@@ -3534,7 +3736,23 @@ class ExecutionCoordinator:
                 return False
             auth, _pnl_s, b_eff = self.store.get_effective_budget_state()
             for c in c_map.values():
-                if self.store.has_consumed_hand(c.hand_id):
+                cand_chash = compute_contract_hash(
+                    dossier_id=c.dossier_id,
+                    hand_id=c.hand_id,
+                    p5_episode_id=c.episode_id,
+                    decision_sha256=c.decision_sha256,
+                    condition_sha256=c.condition_sha256,
+                    short_instrument=c.short_instrument,
+                    long_instrument=c.long_instrument,
+                    expiry_ms=c.expiry_ms,
+                )
+                if self.store.has_consumed_decision(
+                    hand_id=c.hand_id,
+                    p5_episode_id=c.episode_id,
+                    contract_hash=cand_chash,
+                    decision_id=c.decision_id,
+                    decision_sha256=c.decision_sha256,
+                ):
                     continue
                 perm = check_new_exposure_permission(
                     purpose="ADMIT",
@@ -3780,7 +3998,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--control-port", type=int, default=0)
     parser.add_argument("--control-token-file", type=Path, default=None)
     parser.add_argument("--allowed-peer-uids", default=os.environ.get("ASTRA_EXEC_ALLOWED_PEER_UIDS", ""))
-    parser.add_argument("--entry-armed", choices=("0", "1"), default=os.environ.get("ASTRA_EXEC_ENTRY_ARMED"))
+    raw_entry_armed = os.environ.get("ASTRA_EXEC_ENTRY_ARMED")
+    default_entry_armed = raw_entry_armed.strip() if raw_entry_armed and raw_entry_armed.strip() else None
+    parser.add_argument("--entry-armed", choices=("0", "1"), default=default_entry_armed)
     parser.add_argument("--budget-cap-btc", default=os.environ.get("ASTRA_EXEC_BUDGET_CAP_BTC"))
     parser.add_argument("--max-qty-btc", default=os.environ.get("ASTRA_EXEC_MAX_QTY_BTC"))
     parser.add_argument("--reset-grant-baseline", action="store_true")

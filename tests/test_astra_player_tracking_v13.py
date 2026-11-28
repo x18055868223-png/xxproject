@@ -1958,5 +1958,169 @@ def test_failed_refresh_quote_never_locks_pre_failure_current_view_or_masks_reas
     assert dossier.read(hand / 'decision.json')['judgment']['action'] == 'Accept'
 
 
+def test_is_live_production_mode_and_sync_live_suppression(tmp_path, monkeypatch):
+    monkeypatch.delenv('ASTRA_PLAYER_EXECUTION_MODE', raising=False)
+    monkeypatch.delenv('ASTRA_EXEC_STATUS_PATH', raising=False)
+    assert tracking._is_live_production_mode() is False
+
+    monkeypatch.setenv('ASTRA_PLAYER_EXECUTION_MODE', 'LIVE')
+    assert tracking._is_live_production_mode() is True
+    monkeypatch.setenv('ASTRA_PLAYER_EXECUTION_MODE', 'SHADOW_ONLY')
+    assert tracking._is_live_production_mode() is False
+    monkeypatch.delenv('ASTRA_PLAYER_EXECUTION_MODE', raising=False)
+
+    st_file = tmp_path / 'public_status.json'
+    st_file.write_text(json.dumps({
+        'mode': 'LIVE', 'stale': False, 'generated_at_ms': 1_795_700_000_000, 'stale_after_ms': 45_000
+    }), encoding='utf-8')
+    assert tracking._is_live_production_mode(st_file, now_ms=1_795_700_010_000) is True
+    assert tracking._is_live_production_mode(st_file, now_ms=1_795_700_100_000) is False
+
+    st_file.write_text(json.dumps({
+        'mode': 'TESTNET', 'stale': False, 'generated_at_ms': 1_795_700_000_000, 'stale_after_ms': 45_000
+    }), encoding='utf-8')
+    assert tracking._is_live_production_mode(st_file, now_ms=1_795_700_010_000) is False
+
+    # LIVE sync() on prior verified revoke suppresses shadow_exit.json, terminal.json, SIMULATED_ORDER, SHADOW_EXITED
+    wb, d, hand, now, _ = sample(tmp_path / 'live_sync', 'Accept / Call')
+    with serving(wb) as base:
+        rec = tracking.link(d, hand, post(base, wb), RULE)
+    ep = hand.parent.parent / 'episodes' / rec['origin']['dossier_episode_id']
+    rev_id = 'rev_' + 'aa11bb22' * 3
+    rev_dec = {
+        'review_id': rev_id, 'status': 'VALID', 'verdict': 'REVOKE',
+        'shadow_action': 'REVOKE_ALIGNED', 'protocol_status': 'ALIGNED',
+        'public_reply': '触发撤销', 'requested_at_ms': now[0] + 100, 'decided_at_ms': now[0] + 200,
+    }
+    dossier.publish(ep / 'reviews' / rev_id, {
+        'decision.json': dossier.encode(rev_dec),
+        'attempt.json': dossier.encode({'review_id': rev_id, 'status': 'VALID'}),
+    })
+    now[0] += 1_000
+    with serving(wb) as base:
+        out_rev = tracking.sync(d, hand, post(base, wb), live_mode=True)
+    assert out_rev['state'] == 'LIVE_REVOKED_EXITING'
+    assert out_rev['checks'] == []
+    assert out_rev['hold_review']['action'] == 'ALREADY_REVOKED'
+    assert out_rev['hold_review']['live_mode'] is True
+    assert not (hand / 'tracking' / 'shadow_exit.json').exists()
+    assert not (hand / 'tracking' / 'terminal.json').exists()
+    ev_kinds = {dossier.read(p)['kind'] for p in (ep / 'events').glob('*.json')}
+    assert 'SIMULATED_ORDER' not in ev_kinds
+    assert 'SHADOW_EXITED' not in ev_kinds
+
+    # LIVE sync() on expired hand records OBSERVATION without counterfactual terminal.json
+    wb2, d2, hand2, now2, exp2 = sample(tmp_path / 'live_exp', 'Accept / Call')
+    with serving(wb2) as base2:
+        svc2 = post(base2, wb2)
+        rec2 = tracking.link(d2, hand2, svc2, RULE)
+        ep2 = hand2.parent.parent / 'episodes' / rec2['origin']['dossier_episode_id']
+        now2[0] = exp2 + 5 * M
+        wb2.refresh(now_ms=now2[0], record_daily=False)
+        out_exp = tracking.sync(d2, hand2, svc2, check_due=False, live_mode=True)
+    assert out_exp['settlement'] == 'deferred_to_live_execution'
+    assert not (hand2 / 'tracking' / 'terminal.json').exists()
+    assert not (hand2 / 'tracking' / 'exports').exists()
+    assert any(dossier.read(p)['kind'] == 'OBSERVATION' for p in (ep2 / 'events').glob('*.json'))
+
+
+def test_archive_settled_live_executions_idempotent_and_guards(tmp_path):
+    wb, d, hand, now, _ = sample(tmp_path / 'arch', 'Accept / Call')
+    with serving(wb) as base:
+        rec = tracking.link(d, hand, post(base, wb), RULE)
+    ep = hand.parent.parent / 'episodes' / rec['origin']['dossier_episode_id']
+    dossier_id = hand.parent.parent.name
+    hand_id = hand.name
+    now[0] += 10 * M
+    ledger_path = tmp_path / 'settled_ledger.json'
+    ledger_path.write_text(json.dumps({
+        'schema': 'astra_exec_settled_ledger@1.0.0',
+        'episodes': [
+            {
+                'episode_id': 'ep_missing_tx',
+                'hand_id': hand_id,
+                'dossier_id': dossier_id,
+                'p5_episode_id': ep.name,
+                'mode': 'LIVE',
+                'actual_exit_reason': 'TP_FILLED',
+                'terminal_outcome': 'EARLY_FLAT_SETTLED',
+                'phase': 'CASHFLOW_SETTLED',
+                'realized_pnl_btc': '0.001',
+                'actual_fees_btc': '0.0001',
+                'settlement_pnl_btc': '0',
+                'cashflow_btc': '0.001',
+                'ep_filled_btc': '0.1',
+                'es_filled_btc': '0.1',
+                'matched_qty_btc': '0.1',
+                'matched_net_credit_btc': '0.002',
+                'trades_missing_tx_log_count': 1,
+                'short_liability_cleared': True,
+                'inventory_cleared': True,
+                'cashflow_settled': True,
+                'updated_at_ms': now[0] - 1000,
+                'ledger': {'trades': [], 'two_stage_settlement': None},
+                'commands': [],
+            },
+            {
+                'episode_id': 'ep_live_ok',
+                'hand_id': hand_id,
+                'dossier_id': dossier_id,
+                'p5_episode_id': ep.name,
+                'mode': 'LIVE',
+                'actual_exit_reason': 'TP_FILLED',
+                'terminal_outcome': 'EARLY_FLAT_SETTLED',
+                'phase': 'CASHFLOW_SETTLED',
+                'realized_pnl_btc': '0.0012',
+                'actual_fees_btc': '0.0001',
+                'settlement_pnl_btc': '0',
+                'cashflow_btc': '0.0012',
+                'ep_filled_btc': '0.1',
+                'es_filled_btc': '0.1',
+                'matched_qty_btc': '0.1',
+                'matched_net_credit_btc': '0.0025',
+                'trades_missing_tx_log_count': 0,
+                'short_liability_cleared': True,
+                'inventory_cleared': True,
+                'cashflow_settled': True,
+                'updated_at_ms': now[0] - 500,
+                'ledger': {'trades': [{'trade_id': 't1'}], 'two_stage_settlement': {'stage': 2}},
+                'commands': [],
+            },
+        ],
+    }), encoding='utf-8')
+
+    # Even if service('stop') raises, archiving still succeeds cleanly
+    def _failing_stop(action, body):
+        raise RuntimeError('workbench down')
+
+    rows1 = tracking.archive_settled_live_executions(d, ledger_path, service=_failing_stop)
+    assert len(rows1) == 1
+    assert rows1[0]['exec_episode_id'] == 'ep_live_ok'
+    live_file = hand / 'tracking' / 'live_settlement.json'
+    assert live_file.is_file()
+    live_rec = dossier.read(live_file)
+    assert live_rec['schema'] == 'live_execution_archive@1'
+    assert live_rec['realized_pnl_btc'] == '0.0012'
+    assert live_rec['trades'] == [{'trade_id': 't1'}]
+    assert (ep / 'events' / 'live_archive_ep_live_ok.json').is_file()
+    assert not (ep / 'events' / 'live_archive_ep_missing_tx.json').exists()
+
+    # Summary + episode_management_summary + _event_projection recognize it
+    exp_ms = dossier.read(hand / 'expected.json')['expiry_ms']
+    manifest = dossier.read(d.path(exp_ms) / 'manifest.json')
+    assert hand_id in (manifest.get('live_archived_hands') or [])
+    mgmt_sum = tracking.episode_management_summary(d.root, dossier_id, hand_id)
+    assert mgmt_sum['live_execution_archive']['exec_episode_id'] == 'ep_live_ok'
+    proj = tracking._event_projection(dossier.read(ep / 'events' / 'live_archive_ep_live_ok.json'))
+    assert 'TP_FILLED' in proj['summary'] and '0.0012' in proj['summary']
+
+    # Second call is 100% idempotent (returns [], zero duplicate writes)
+    bytes_before = live_file.read_bytes()
+    rows2 = tracking.archive_settled_live_executions(d, ledger_path, service=_failing_stop)
+    assert rows2 == []
+    assert live_file.read_bytes() == bytes_before
+
+
+
 
 

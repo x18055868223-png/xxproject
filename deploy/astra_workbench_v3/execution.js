@@ -54,7 +54,7 @@ const HALT_CN = {
   WRITES_DISABLED: "已停写",
   MARGIN_OR_STRESS_INSUFFICIENT: "资金或压力门不足",
   MARGIN_PRECHECK_FAILED: "资金或压力门不足",
-  CAPITAL_NOT_ARMED: "入场未启用",
+  CAPITAL_NOT_ARMED: "新开仓已暂停",
   RUNTIME_ANOMALY_HALT: "运行异常",
 };
 
@@ -406,9 +406,11 @@ export function execModel(status, { fixture = false, nowMs = Date.now(), fetched
   const auth = status ? authOf(status) : null;
   const effBudget = auth?.effective_budget_btc ?? auth?.b_eff_btc;
   const hist = Array.isArray(status?.history_episodes) ? status.history_episodes : [];
+  const slotOccupied = Boolean(status?.slot_occupancy?.occupied ?? ep);
+  const lockedUnfilled = Array.isArray(status?.locked_unfilled_hands) ? status.locked_unfilled_hands : [];
 
   return {
-    mode, modeInfo, fixture, fresh, armed: armedOf(status || {}), shadowMode, writesOff, takeover,
+    mode, modeInfo, fixture, fresh, armed: armedOf(status || {}), shadowMode, writesOff, takeover, slotOccupied, lockedUnfilled,
     level, stripText: `${fixture ? "模拟" : "执行"} · ${stripCore}`,
     stripTitle: `${modeInfo.text} · ${fresh.text}`,
     banners, stage, ep, cmds, unknown, openRisk, refNow,
@@ -459,12 +461,15 @@ function row(k, main, sub, tone = "") {
 }
 
 function renderHead(m, opts) {
+  const authChip = m.shadowMode ? null
+    : (m.writesOff || m.armed === false) ? h("span", { class: "chip warn", text: "新开仓已暂停" })
+    : m.armed === true && m.slotOccupied ? h("span", { class: "chip", text: "自动开仓已启用 · 等待当前局结清" })
+    : m.armed === true ? h("span", { class: "chip ok", text: "自动开仓已启用" })
+    : null;
   const tags = h("div", { class: "exec-tags" },
     h("span", { class: `seal ${m.stage.tone}`, text: m.stage.text }),
     h("span", { class: `chip exec-mode ${m.modeInfo.tone}`, text: m.modeInfo.text }),
-    m.fixture || m.shadowMode ? null
-      : m.armed === true ? h("span", { class: "chip", text: "入场已启用" })
-      : m.armed === false ? h("span", { class: "chip warn", text: "入场未启用" }) : null);
+    authChip);
   const meta = [];
   if (m.account) {
     meta.push(`可用 ${fmtDec(m.account.available, "BTC")}`);
@@ -489,9 +494,9 @@ function renderBanners(m) {
 function renderIdle(m) {
   const why = m.shadowMode ? "影子模式只观察 AI 牌手决策，不会下单。"
     : m.writesOff ? "执行器写入已停用，不会新开仓。"
-    : m.armed === false ? "入场未启用：出现 Accept 也不会新开仓。"
-    : m.armed === true ? "出现新鲜有效的 AI 牌手 Accept 且资金与保证金门通过后，执行器自动建仓。"
-    : "出现新鲜有效的 AI 牌手 Accept 后由执行器自动建仓（入场启用状态未接入）。";
+    : m.armed === false ? "新开仓已暂停：出现 Accept 也不会新开仓（若有既有持仓，仍继续托管）。"
+    : m.armed === true ? "自动开仓已启用：出现新鲜有效的 AI 牌手 Accept 且资金与保证金门通过后，执行器自动建仓。"
+    : "出现新鲜有效的 AI 牌手 Accept 后由执行器自动建仓（自动开仓状态未接入）。";
   const box = h("div", { class: "exec-idle" }, h("p", { class: "exec-idle-main" }, h("b", { text: "无未结清对局。" }), ` ${why}`));
   const last = m.last;
   if (last) {
@@ -571,9 +576,28 @@ function renderEpisode(m) {
     m.stage.stage2 ? h("span", { class: "chip warn", text: "交割期货未结" }) : null,
   ];
   const matchedPos = nonZero(entry.matched_qty_btc);
+  const val = acct.valuation || {};
+  const uMark = acct.unrealized_mark_pnl_btc;
+  const uExec = acct.unrealized_executable_pnl_btc;
+  const valAsof = isNum(val.valuation_asof_ms) ? `，截至 ${clock(val.valuation_asof_ms)}` : "";
+  let unrealizedLine = null;
+  if (m.stage.key !== "settled") {
+    if (val.stale === true) {
+      unrealizedLine = "净未实现估值滞后";
+    } else if (String(val.preferred_basis || "").toUpperCase().startsWith("EXECUTABLE") && isDec(uExec)) {
+      unrealizedLine = `净未实现 ${signed(uExec)}（可执行盘口${valAsof}）`;
+    } else if (isDec(uMark)) {
+      unrealizedLine = `净未实现 ${signed(uMark)}（标记价${valAsof}）` + (isDec(uExec) ? ` · 可执行盘口 ${signed(uExec)}` : "");
+    } else if (isDec(uExec)) {
+      unrealizedLine = `净未实现 ${signed(uExec)}（可执行盘口${valAsof}）`;
+    } else if (matchedPos || nonZero(entry.ep_filled_btc)) {
+      const miss = Array.isArray(val.missing_reasons) && val.missing_reasons.length ? `（${val.missing_reasons.join("、")}）` : "";
+      unrealizedLine = `估值缺失${miss}`;
+    }
+  }
   const posSub = [
     matchedPos && isDec(entry.matched_net_credit_btc) ? `配对净信用 ${fmtDec(entry.matched_net_credit_btc, "BTC")}` : null,
-    isDec(acct.unrealized_executable_pnl_btc) && m.stage.key !== "settled" ? `按盘口可平 ${signed(acct.unrealized_executable_pnl_btc)}` : null,
+    unrealizedLine,
   ].filter(Boolean).join(" · ") || null;
 
   const rows = [
@@ -596,24 +620,55 @@ function renderEpisode(m) {
   return h("div", { class: "exec-episode" }, title, h("div", { class: "deck-rows exec-rows" }, ...rows), showCmds ? renderCmds(m.cmds) : null);
 }
 
+function renderLockedUnfilled(m) {
+  if (!m.lockedUnfilled.length) return null;
+  return h("section", { class: "exec-unfilled" },
+    h("h4", { text: `已锁定 · 尚未成交牌局（${m.lockedUnfilled.length}）` }),
+    h("ul", { class: "exec-unfilled-list" }, ...m.lockedUnfilled.map((it) => {
+      const href = dossierHref(it);
+      const shortLeg = it.short_instrument || (isNum(it.short_strike_usd) ? String(it.short_strike_usd) : "—");
+      const longLeg = it.long_instrument || (isNum(it.long_strike_usd) ? String(it.long_strike_usd) : "—");
+      return h("li", { class: "exec-unfilled-item" },
+        h("div", { class: "exec-unfilled-head" },
+          h("b", { text: `${sideCn(it.side)} · 卖 ${shortLeg} / 买 ${longLeg}` }),
+          h("span", { class: "chip warn", text: it.stage_label || "尚未成交" }),
+          isNum(it.locked_at_ms) ? h("span", { class: "muted small num", text: `锁定 ${clock(it.locked_at_ms)}` }) : null,
+          href ? h("a", { class: "exec-link", href, text: "查看卷宗" }) : null),
+        it.reason_text ? h("p", { class: "muted small", text: it.reason_text }) : null);
+    })));
+}
+
 function renderMore(status, m) {
   const ep = m.ep;
   const det = h("details", { class: "exec-more" }, h("summary", { text: ep ? "实盘账本、影子参照与原始编号" : "原始编号" }));
   const inner = h("div", { class: "exec-more-body" });
   if (ep) {
     const e = ep.ledger?.entry || {}, a = ep.ledger?.accounting || {};
+    const v = a.valuation || {};
+    const basisTxt = v.stale ? "估值滞后"
+      : String(v.preferred_basis || "").toUpperCase().startsWith("EXECUTABLE") ? "可执行盘口"
+      : (isDec(a.unrealized_mark_pnl_btc) || isDec(a.unrealized_executable_pnl_btc)) ? "标记价"
+      : (Array.isArray(v.missing_reasons) && v.missing_reasons.length ? `估值缺失（${v.missing_reasons.join("、")}）` : "估值缺失");
+    const valClock = isNum(v.valuation_asof_ms) ? ` · 截至 ${clock(v.valuation_asof_ms)}` : "";
     const kv = (rows) => h("dl", { class: "kv" }, ...rows.flatMap(([k, v]) => [h("dt", { text: k }), h("dd", { text: v })]));
-    inner.append(h("section", { class: "exec-book real" }, h("h4", { text: "实盘账本 · 交易所成交与流水" }), kv([
+    const bookRows = [
       ["保护 / 短腿已成", `${fmtDec(e.ep_filled_btc)} / ${fmtDec(e.es_filled_btc, "BTC")}`],
       ["配对量 · 净信用", `${fmtDec(e.matched_qty_btc, "BTC")} · ${fmtDec(e.matched_net_credit_btc, "BTC")}`],
       ["净现金流", fmtDec(a.cashflow_btc, "BTC")],
       ["未平开仓信用", `${fmtDec(a.open_entry_credit_btc, "BTC")}（不计收益）`],
       ["已实现 · 本局合计", `${fmtDec(a.realized_closed_pnl_btc)} · ${fmtDec(a.episode_total_realized_pnl_btc, "BTC")}`],
       ["未配对保护成本", fmtDec(a.unmatched_prot_cost_btc, "BTC")],
-      ["未实现 标记 / 盘口", `${fmtDec(a.unrealized_mark_pnl_btc)} / ${fmtDec(a.unrealized_executable_pnl_btc, "BTC")}`],
+      ["净未实现 标记 / 盘口", `${isDec(a.unrealized_mark_pnl_btc) ? signed(a.unrealized_mark_pnl_btc) : "未知"} / ${isDec(a.unrealized_executable_pnl_btc) ? signed(a.unrealized_executable_pnl_btc) : "未知"}`],
+      ["估值口径与时钟", `${basisTxt}${valClock}`],
+    ];
+    if (isDec(a.total_mtm_mark_pnl_btc) || isDec(a.total_mtm_executable_pnl_btc)) {
+      bookRows.push(["合计净盈亏 标记 / 盘口", `${isDec(a.total_mtm_mark_pnl_btc) ? signed(a.total_mtm_mark_pnl_btc) : "未知"} / ${isDec(a.total_mtm_executable_pnl_btc) ? signed(a.total_mtm_executable_pnl_btc) : "未知"}`]);
+    }
+    bookRows.push(
       ["交割现金流", fmtDec(a.settlement_pnl_btc, "BTC")],
       ["手续费 实付 / 预估", `${fmtDec(a.actual_fees_btc)} / ${fmtDec(a.estimated_fees_btc, "BTC")}`],
-    ])));
+    );
+    inner.append(h("section", { class: "exec-book real" }, h("h4", { text: "实盘账本 · 交易所成交与流水" }), kv(bookRows)));
     const sh = ep.shadow_counterfactual;
     const tier = sh?.valuation_tier ? (VALUATION_TIER_CN[sh.valuation_tier] || String(sh.valuation_tier)) : "未知";
     inner.append(h("section", { class: "exec-book shadow" }, h("h4", { text: "影子参照 · 研究对比，不是实盘流水" }),
@@ -667,6 +722,8 @@ export function renderExecution(box, execState, opts = {}) {
   const banners = renderBanners(m);
   if (banners) box.append(banners);
   box.append(m.ep ? renderEpisode(m) : renderIdle(m));
+  const unfilled = renderLockedUnfilled(m);
+  if (unfilled) box.append(unfilled);
   const more = renderMore(status, m);
   more.open = Boolean(opts.moreOpen);
   more.addEventListener("toggle", () => opts.onToggleMore?.(more.open));

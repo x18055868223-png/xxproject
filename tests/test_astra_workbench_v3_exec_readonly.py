@@ -165,7 +165,7 @@ def test_missing_reads_unknown_not_zero_and_stale_is_flagged():
     assert model(dict(s, mode="LIVE"))["mode"]["tone"] == "real"
     live_unarmed = dict(states()["idle"], mode="LIVE", writes_enabled=True)
     rendered_live_unarmed = render({"s": live_unarmed}, "(() => { const b = document.createElement('div'); E.renderExecution(b, {status: p.s}, {}); return b.textContent; })()")
-    assert "入场未启用" in rendered_live_unarmed
+    assert "新开仓已暂停" in rendered_live_unarmed and "入场未启用" not in rendered_live_unarmed
     live_takeover = dict(s, mode="LIVE", writes_enabled=False, manual_takeover_required=False)
     m_takeover = model(live_takeover, fixture=False, nowMs=live_takeover["generated_at_ms"])
     assert m_takeover["stage"]["key"] == "takeover" and m_takeover["level"] == "bad"
@@ -229,7 +229,7 @@ def test_every_scenario_renders_the_four_rows_without_placeholders():
     for key, r in out.items():
         assert "undefined" not in r["text"] and "NaN" not in r["text"] and "null" not in r["text"], key
         assert r["inputs"] == 0 and all(c.startswith("chip") for c in r["buttons"]), key
-        assert r["rows"] == (0 if key in ("idle", "settled") else 4), key
+        assert r["rows"] == (0 if key in ("idle", "settled", "armed_idle", "locked_unfilled") else 4), key
         assert "模拟数据" in r["text"], key
     assert "上一局" in out["settled"]["text"] and "到期交割结清" in out["settled"]["text"]
     assert "结果未知" in out["unknown"]["text"] and "已停写" in out["takeover"]["text"]
@@ -305,7 +305,7 @@ def test_real_coordinator_public_status_contract_renders_honestly(tmp_path: Path
         m_tp = model(st_tp, fixture=False, nowMs=st_tp["generated_at_ms"])
         assert m_tp["stage"]["key"] == "hold"
         rendered_tp = render({"s": st_tp, "now": st_tp["generated_at_ms"]}, "(() => { const b = document.createElement('div'); E.renderExecution(b, {status: p.s}, {nowMs: p.now}); return b.textContent; })()")
-        assert "风险预算" in rendered_tp and "入场已启用" in rendered_tp and "undefined" not in rendered_tp
+        assert "风险预算" in rendered_tp and "自动开仓已启用 · 等待当前局结清" in rendered_tp and "undefined" not in rendered_tp
 
         # 2. Historical cleared 10009 alert with revoke.cash_wall_10009=False must NOT show stale cash-wall danger banner
         cleared_10009 = json.loads(json.dumps(st_tp))
@@ -332,3 +332,43 @@ def test_real_coordinator_public_status_contract_renders_honestly(tmp_path: Path
         assert "−0.0000005 BTC" in rendered_sci and "未知" not in rendered_sci.split("影子退出盈亏")[1][:30]
     finally:
         st.close()
+
+
+def test_armed_paused_locked_unfilled_and_true_unrealized_valuation():
+    s = states()
+    exec_src = (FRONT / "execution.js").read_text(encoding="utf-8")
+    assert "入场未启用" not in exec_src
+
+    out = render(
+        {"s": s},
+        "Object.fromEntries(['armed_idle','armed_waiting','paused_holding','locked_unfilled','stale','tp'].map((k) => {"
+        " const b = document.createElement('div');"
+        " E.renderExecution(b, {status: p.s[k], fixtureKeys: [k]}, {fixture: true});"
+        " const els = b.all();"
+        " return [k, {text: b.textContent, links: els.filter((e) => e.tagName === 'A').map((e) => e.attrs.href),"
+        " buttons: els.filter((e) => e.tagName === 'BUTTON').length}]; }))",
+    )
+    assert "自动开仓已启用" in out["armed_idle"]["text"]
+    assert "等待当前局结清" not in out["armed_idle"]["text"]
+    assert "自动开仓已启用 · 等待当前局结清" in out["armed_waiting"]["text"]
+    assert "新开仓已暂停" in out["paused_holding"]["text"]
+    assert "持仓 · 止盈托管" in out["paused_holding"]["text"]
+    assert "净未实现 +0.00004375 BTC（标记价" in out["paused_holding"]["text"]
+    assert "可执行盘口 +0.00001375 BTC" in out["paused_holding"]["text"]
+
+    lu = out["locked_unfilled"]
+    assert "已锁定 · 尚未成交牌局（1）" in lu["text"]
+    assert "BTC-26NOV26-58000-P" in lu["text"] and "新开仓已暂停" in lu["text"]
+    assert "#player-hand/Deribit_BTC_20261126T080000Z/hand_3f9a0c41d2b7e8a5c6f10b2d" in lu["links"]
+    assert lu["buttons"] == 1  # only the simulated scenario chip
+
+    assert "净未实现估值滞后" in out["stale"]["text"]
+    assert "估值滞后" in out["stale"]["text"]
+
+    missing_val = json.loads(json.dumps(s["tp"]))
+    acct = missing_val["active_episode"]["ledger"]["accounting"]
+    acct["unrealized_mark_pnl_btc"] = None
+    acct["unrealized_executable_pnl_btc"] = None
+    acct["valuation"] = {"preferred_basis": "MARK", "mark_available": False, "executable_available": False, "stale": False, "missing_reasons": ["short_book_missing"]}
+    rendered_miss = render({"s": missing_val}, "(() => { const b = document.createElement('div'); E.renderExecution(b, {status: p.s}, {}); return b.textContent; })()")
+    assert "估值缺失（short_book_missing）" in rendered_miss

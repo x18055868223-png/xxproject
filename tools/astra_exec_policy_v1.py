@@ -208,6 +208,8 @@ def check_new_exposure_permission(
 
     # Freshness & expiry time gates evaluated at the current post-query / send boundary timestamp
     if purpose in {"ADMIT", "EP"} and p5_contract is not None:
+        if p5_contract.shadow_terminal_excluded:
+            return ExposurePermission(False, "SHADOW_TERMINAL_HAND_EXCLUDED", halt_entry=(episode is not None))
         if p5_contract.decided_at_ms <= 0:
             return ExposurePermission(False, "DECISION_TIMESTAMP_OUT_OF_WINDOW", halt_entry=(episode is not None))
         if p5_contract.link_recorded_at_ms <= 0:
@@ -1422,7 +1424,12 @@ def evaluate_step(
                     idx = min(episode.rx_attempts - 1, len(sched) - 1)
                     wait_ms = sched[idx]
                 if wait_ms == 0 or (now_ms - episode.last_rx_attempt_ms) >= wait_ms:
-                    buy_qty = quant_qty(short_qty - pending_rx_rem, short_spec.min_trade_amount)
+                    eff_rx_short_qty = (
+                        min(short_qty, exp_short_from_fills)
+                        if (close_short_filled > ZERO and not es_trades_lagging and not close_trades_lagging)
+                        else short_qty
+                    )
+                    buy_qty = quant_qty(eff_rx_short_qty - pending_rx_rem, short_spec.min_trade_amount)
                     if buy_qty >= short_spec.min_trade_amount:
                         if (
                             not sb_fresh

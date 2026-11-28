@@ -3,8 +3,12 @@
  "simulated": true,
  "note": "本地预览模拟情景；全部数值虚构，不是交易所事实。只由本地预览服务器提供，不进入 deploy/ 发布目录。",
  "default": "tp",
- "labels": {
+  "labels": {
   "idle": "空闲（影子）",
+  "armed_idle": "自动开仓·空闲",
+  "armed_waiting": "自动开仓·等待结清",
+  "paused_holding": "已暂停开新·持仓托管",
+  "locked_unfilled": "已锁定·尚未成交",
   "entry": "建仓",
   "tp": "止盈托管",
   "revoke": "REVOKE 退出",
@@ -291,10 +295,27 @@
       "open_entry_credit_btc": "0.00026375",
       "realized_closed_pnl_btc": "0",
       "unmatched_prot_cost_btc": "0",
-      "episode_total_realized_pnl_btc": "0",
-      "unrealized_mark_pnl_btc": "-0.00004",
-      "unrealized_executable_pnl_btc": "-0.00007",
-      "settlement_pnl_btc": "0",
+       "episode_total_realized_pnl_btc": "0",
+       "unrealized_mark_pnl_btc": "0.00004375",
+       "unrealized_executable_pnl_btc": "0.00001375",
+       "total_mtm_mark_pnl_btc": "0.00004375",
+       "total_mtm_executable_pnl_btc": "0.00001375",
+       "valuation": {
+        "preferred_basis": "MARK",
+        "mark_available": true,
+        "executable_available": true,
+        "valuation_asof_ms": 1795615198000,
+        "short_mark_btc": "0.0031",
+        "short_bid_btc": "0.0030",
+        "short_ask_btc": "0.0032",
+        "long_mark_btc": "0.0009",
+        "long_bid_btc": "0.0008",
+        "long_ask_btc": "0.0010",
+        "spot_usd": "61240.5",
+        "stale": false,
+        "missing_reasons": []
+       },
+       "settlement_pnl_btc": "0",
       "actual_fees_btc": "0.00004625",
       "estimated_fees_btc": "0.00004625"
      },
@@ -806,8 +827,25 @@
       "realized_closed_pnl_btc": "0",
       "unmatched_prot_cost_btc": "0",
       "episode_total_realized_pnl_btc": "0",
-      "unrealized_mark_pnl_btc": "-0.0061",
-      "unrealized_executable_pnl_btc": "-0.0074",
+      "unrealized_mark_pnl_btc": "-0.00021",
+      "unrealized_executable_pnl_btc": "-0.00028",
+      "total_mtm_mark_pnl_btc": "-0.00021",
+      "total_mtm_executable_pnl_btc": "-0.00028",
+      "valuation": {
+       "preferred_basis": "MARK",
+       "mark_available": true,
+       "executable_available": true,
+       "valuation_asof_ms": 1795615198000,
+       "short_mark_btc": "0.0056",
+       "short_bid_btc": "0.0055",
+       "short_ask_btc": "0.0058",
+       "long_mark_btc": "0.0009",
+       "long_bid_btc": "0.0008",
+       "long_ask_btc": "0.0010",
+       "spot_usd": "61240.5",
+       "stale": false,
+       "missing_reasons": []
+      },
       "settlement_pnl_btc": "0",
       "actual_fees_btc": "0.00004625",
       "estimated_fees_btc": "0.00004625"
@@ -942,10 +980,27 @@
       "open_entry_credit_btc": "0.00026375",
       "realized_closed_pnl_btc": "0",
       "unmatched_prot_cost_btc": "0",
-      "episode_total_realized_pnl_btc": "0",
-      "unrealized_mark_pnl_btc": "-0.00004",
-      "unrealized_executable_pnl_btc": "-0.00007",
-      "settlement_pnl_btc": "0",
+       "episode_total_realized_pnl_btc": "0",
+       "unrealized_mark_pnl_btc": "0.00004375",
+       "unrealized_executable_pnl_btc": "0.00001375",
+       "total_mtm_mark_pnl_btc": "0.00004375",
+       "total_mtm_executable_pnl_btc": "0.00001375",
+       "valuation": {
+        "preferred_basis": "MARK",
+        "mark_available": true,
+        "executable_available": true,
+        "valuation_asof_ms": 1795615198000,
+        "short_mark_btc": "0.0031",
+        "short_bid_btc": "0.0030",
+        "short_ask_btc": "0.0032",
+        "long_mark_btc": "0.0009",
+        "long_bid_btc": "0.0008",
+        "long_ask_btc": "0.0010",
+        "spot_usd": "61240.5",
+        "stale": false,
+        "missing_reasons": []
+       },
+       "settlement_pnl_btc": "0",
       "actual_fees_btc": "0.00004625",
       "estimated_fees_btc": "0.00004625"
      },
@@ -1064,28 +1119,45 @@
       "limit_price": "0.0003"
      }
     ],
-    "alerts": [
-     "HOLD_REVIEW_LLM_UNAVAILABLE"
-    ],
-    "ledger": {
-     "schema": "astra_exec_ledger@1.2.0",
-     "entry": {
-      "ep_filled_btc": "0.1",
-      "es_filled_btc": "0.1",
-      "matched_qty_btc": "0.1",
-      "unmatched_prot_qty_btc": "0",
-      "matched_net_credit_btc": "0.00026375",
-      "unmatched_prot_cost_btc": "0"
-     },
-     "accounting": {
-      "cashflow_btc": "0.00026375",
-      "open_entry_credit_btc": "0.00026375",
-      "realized_closed_pnl_btc": "0",
-      "unmatched_prot_cost_btc": "0",
-      "episode_total_realized_pnl_btc": "0",
-      "unrealized_mark_pnl_btc": "-0.00004",
-      "unrealized_executable_pnl_btc": "-0.00007",
-      "settlement_pnl_btc": "0",
+     "alerts": [
+      "HOLD_REVIEW_LLM_UNAVAILABLE"
+     ],
+     "ledger": {
+      "schema": "astra_exec_ledger@1.2.0",
+      "entry": {
+       "ep_filled_btc": "0.1",
+       "es_filled_btc": "0.1",
+       "matched_qty_btc": "0.1",
+       "unmatched_prot_qty_btc": "0",
+       "matched_net_credit_btc": "0.00026375",
+       "unmatched_prot_cost_btc": "0"
+      },
+      "accounting": {
+       "cashflow_btc": "0.00026375",
+       "open_entry_credit_btc": "0.00026375",
+       "realized_closed_pnl_btc": "0",
+       "unmatched_prot_cost_btc": "0",
+        "episode_total_realized_pnl_btc": "0",
+        "unrealized_mark_pnl_btc": "0.00004375",
+        "unrealized_executable_pnl_btc": "0.00001375",
+        "total_mtm_mark_pnl_btc": "0.00004375",
+        "total_mtm_executable_pnl_btc": "0.00001375",
+        "valuation": {
+         "preferred_basis": "MARK",
+         "mark_available": true,
+         "executable_available": true,
+         "valuation_asof_ms": 1795615198000,
+         "short_mark_btc": "0.0031",
+         "short_bid_btc": "0.0030",
+         "short_ask_btc": "0.0032",
+         "long_mark_btc": "0.0009",
+         "long_bid_btc": "0.0008",
+         "long_ask_btc": "0.0010",
+         "spot_usd": "61240.5",
+         "stale": true,
+         "missing_reasons": []
+        },
+       "settlement_pnl_btc": "0",
       "actual_fees_btc": "0.00004625",
       "estimated_fees_btc": "0.00004625"
      },
@@ -1209,10 +1281,27 @@
       "open_entry_credit_btc": "0.00026375",
       "realized_closed_pnl_btc": "0",
       "unmatched_prot_cost_btc": "0",
-      "episode_total_realized_pnl_btc": "0",
-      "unrealized_mark_pnl_btc": "-0.00004",
-      "unrealized_executable_pnl_btc": "-0.00007",
-      "settlement_pnl_btc": "0",
+       "episode_total_realized_pnl_btc": "0",
+       "unrealized_mark_pnl_btc": "0.00004375",
+       "unrealized_executable_pnl_btc": "0.00001375",
+       "total_mtm_mark_pnl_btc": "0.00004375",
+       "total_mtm_executable_pnl_btc": "0.00001375",
+       "valuation": {
+        "preferred_basis": "MARK",
+        "mark_available": true,
+        "executable_available": true,
+        "valuation_asof_ms": 1795615198000,
+        "short_mark_btc": "0.0031",
+        "short_bid_btc": "0.0030",
+        "short_ask_btc": "0.0032",
+        "long_mark_btc": "0.0009",
+        "long_bid_btc": "0.0008",
+        "long_ask_btc": "0.0010",
+        "spot_usd": "61240.5",
+        "stale": false,
+        "missing_reasons": []
+       },
+       "settlement_pnl_btc": "0",
       "actual_fees_btc": "0.00004625",
       "estimated_fees_btc": "0.00004625"
      },
@@ -1338,10 +1427,27 @@
       "open_entry_credit_btc": "0.00026375",
       "realized_closed_pnl_btc": "0",
       "unmatched_prot_cost_btc": "0",
-      "episode_total_realized_pnl_btc": "0",
-      "unrealized_mark_pnl_btc": "-0.00004",
-      "unrealized_executable_pnl_btc": "-0.00007",
-      "settlement_pnl_btc": "0",
+       "episode_total_realized_pnl_btc": "0",
+       "unrealized_mark_pnl_btc": "0.00004375",
+       "unrealized_executable_pnl_btc": "0.00001375",
+       "total_mtm_mark_pnl_btc": "0.00004375",
+       "total_mtm_executable_pnl_btc": "0.00001375",
+       "valuation": {
+        "preferred_basis": "MARK",
+        "mark_available": true,
+        "executable_available": true,
+        "valuation_asof_ms": 1795615198000,
+        "short_mark_btc": "0.0031",
+        "short_bid_btc": "0.0030",
+        "short_ask_btc": "0.0032",
+        "long_mark_btc": "0.0009",
+        "long_bid_btc": "0.0008",
+        "long_ask_btc": "0.0010",
+        "spot_usd": "61240.5",
+        "stale": false,
+        "missing_reasons": []
+       },
+       "settlement_pnl_btc": "0",
       "actual_fees_btc": "0.00004625",
       "estimated_fees_btc": "0.00004625"
      },
@@ -1420,6 +1526,360 @@
     "budget_cap_btc": "0.03",
     "max_qty_btc": "0.1",
     "effective_budget_btc": "0.0287"
+   }
+  },
+  "armed_idle": {
+   "schema": "astra_exec_status@1.0.0",
+   "mode": "LIVE",
+   "writes_enabled": true,
+   "writes_disabled_reason": null,
+   "manual_takeover_required": false,
+   "generated_at_ms": 1795615200000,
+   "facts_asof_ms": 1795615198000,
+   "stale_after_ms": 15000,
+   "stale": false,
+   "status_age_ms": 1000,
+   "facts_age_ms": 3000,
+   "health": "OK",
+   "venue_connected": true,
+   "last_error": null,
+   "subaccount_id": "sim-sub-01",
+   "account": {
+    "spot_usd": "61240.5",
+    "equity_btc": "0.0512",
+    "balance_btc": "0.0507",
+    "available_funds_btc": "0.0391",
+    "initial_margin_btc": "0.0098",
+    "maintenance_margin_btc": "0.0074",
+    "margin_buffer_ratio": "6.92"
+   },
+   "slot_occupancy": {
+    "active_count": 0,
+    "max_active": 1,
+    "occupied": false
+   },
+   "locked_unfilled_hands": [],
+   "active_episode": null,
+   "history_episodes": [],
+   "capital_policy": {
+    "entry_armed": true,
+    "entry_paused": false,
+    "budget_cap_btc": "0.03",
+    "max_qty_btc": "0.1",
+    "effective_budget_btc": "0.0287"
+   }
+  },
+  "armed_waiting": {
+   "schema": "astra_exec_status@1.0.0",
+   "mode": "LIVE",
+   "writes_enabled": true,
+   "writes_disabled_reason": null,
+   "manual_takeover_required": false,
+   "generated_at_ms": 1795615200000,
+   "facts_asof_ms": 1795615198000,
+   "stale_after_ms": 15000,
+   "stale": false,
+   "status_age_ms": 1000,
+   "facts_age_ms": 3000,
+   "health": "OK",
+   "venue_connected": true,
+   "last_error": null,
+   "subaccount_id": "sim-sub-01",
+   "account": {
+    "spot_usd": "61240.5",
+    "equity_btc": "0.0512",
+    "balance_btc": "0.0507",
+    "available_funds_btc": "0.0391",
+    "initial_margin_btc": "0.0098",
+    "maintenance_margin_btc": "0.0074",
+    "margin_buffer_ratio": "6.92"
+   },
+   "slot_occupancy": {
+    "active_count": 1,
+    "max_active": 1,
+    "occupied": true
+   },
+   "locked_unfilled_hands": [],
+   "active_episode": {
+    "episode_id": "ep_live_wait_01",
+    "hand_id": "hand_3f9a0c41d2b7e8a5c6f10b2d",
+    "dossier_id": "Deribit_BTC_20261126T080000Z",
+    "side": "put",
+    "short_instrument": "BTC-26NOV26-58000-P",
+    "long_instrument": "BTC-26NOV26-57000-P",
+    "expiry_ms": 1795680000000,
+    "target_qty_btc": "0.1",
+    "decision": {
+     "action": "Accept",
+     "decided_at_ms": 1795614000000
+    },
+    "latest_review": {
+     "action": "HOLD",
+     "at_ms": 1795614660000
+    },
+    "phase": "TP_MANAGED",
+    "terminal_outcome": null,
+    "short_liability_cleared": false,
+    "inventory_cleared": false,
+    "cashflow_settled": false,
+    "entry_closed": true,
+    "entry_closure_reason": "FULL_TARGET_FILLED",
+    "entry_halted": false,
+    "entry_halt_reason": null,
+    "exit_latched": false,
+    "exit_latch_reason": null,
+    "exit_started_at_ms": null,
+    "short_pos_btc": "-0.1",
+    "prot_pos_btc": "0.1",
+    "available_prot_btc": "0.1",
+    "reserved_short_btc": "0.1",
+    "tp": {
+     "substate": "TP_ACTIVE",
+     "active_limit_price_btc": "0.0003",
+     "active_remaining_btc": "0.1",
+     "order_status": "OPEN"
+    },
+    "residual": {
+     "status": "NONE",
+     "unmatched_prot_qty_btc": "0",
+     "unmatched_prot_cost_btc": "0",
+     "recovery_btc": "0"
+    },
+    "open_or_unknown_commands": [],
+    "alerts": [],
+    "ledger": {
+     "schema": "astra_exec_ledger@1.2.0",
+     "entry": {
+      "ep_filled_btc": "0.1",
+      "es_filled_btc": "0.1",
+      "matched_qty_btc": "0.1",
+      "unmatched_prot_qty_btc": "0",
+      "matched_net_credit_btc": "0.00026375",
+      "unmatched_prot_cost_btc": "0"
+     },
+     "accounting": {
+      "cashflow_btc": "0.00026375",
+      "open_entry_credit_btc": "0.00026375",
+      "realized_closed_pnl_btc": "0",
+      "unmatched_prot_cost_btc": "0",
+      "episode_total_realized_pnl_btc": "0",
+      "unrealized_mark_pnl_btc": "0.00004375",
+      "unrealized_executable_pnl_btc": "0.00001375",
+      "total_mtm_mark_pnl_btc": "0.00004375",
+      "total_mtm_executable_pnl_btc": "0.00001375",
+      "valuation": {
+       "preferred_basis": "MARK",
+       "mark_available": true,
+       "executable_available": true,
+       "valuation_asof_ms": 1795615198000,
+       "spot_usd": "61240.5",
+       "stale": false,
+       "missing_reasons": []
+      },
+      "settlement_pnl_btc": "0",
+      "actual_fees_btc": "0.00004625",
+      "estimated_fees_btc": "0.00004625"
+     },
+     "two_stage_settlement": {
+      "stage1_rows": [],
+      "stage2_delivery_rows": [],
+      "other_adjustment_rows": []
+     }
+    },
+    "decided_at_ms": 1795614000000
+   },
+   "history_episodes": [],
+   "capital_policy": {
+    "entry_armed": true,
+    "entry_paused": false,
+    "budget_cap_btc": "0.03",
+    "max_qty_btc": "0.1",
+    "effective_budget_btc": "0.0287"
+   }
+  },
+  "paused_holding": {
+   "schema": "astra_exec_status@1.0.0",
+   "mode": "LIVE",
+   "writes_enabled": true,
+   "writes_disabled_reason": null,
+   "manual_takeover_required": false,
+   "generated_at_ms": 1795615200000,
+   "facts_asof_ms": 1795615198000,
+   "stale_after_ms": 15000,
+   "stale": false,
+   "status_age_ms": 1000,
+   "facts_age_ms": 3000,
+   "health": "OK",
+   "venue_connected": true,
+   "last_error": null,
+   "subaccount_id": "sim-sub-01",
+   "account": {
+    "spot_usd": "61240.5",
+    "equity_btc": "0.0512",
+    "balance_btc": "0.0507",
+    "available_funds_btc": "0.0391",
+    "initial_margin_btc": "0.0098",
+    "maintenance_margin_btc": "0.0074",
+    "margin_buffer_ratio": "6.92"
+   },
+   "slot_occupancy": {
+    "active_count": 1,
+    "max_active": 1,
+    "occupied": true
+   },
+   "locked_unfilled_hands": [],
+   "active_episode": {
+    "episode_id": "ep_live_hold_01",
+    "hand_id": "hand_3f9a0c41d2b7e8a5c6f10b2d",
+    "dossier_id": "Deribit_BTC_20261126T080000Z",
+    "side": "put",
+    "short_instrument": "BTC-26NOV26-58000-P",
+    "long_instrument": "BTC-26NOV26-57000-P",
+    "expiry_ms": 1795680000000,
+    "target_qty_btc": "0.1",
+    "decision": {
+     "action": "Accept",
+     "decided_at_ms": 1795614000000
+    },
+    "latest_review": {
+     "action": "HOLD",
+     "at_ms": 1795614660000
+    },
+    "phase": "TP_MANAGED",
+    "terminal_outcome": null,
+    "short_liability_cleared": false,
+    "inventory_cleared": false,
+    "cashflow_settled": false,
+    "entry_closed": true,
+    "entry_closure_reason": "FULL_TARGET_FILLED",
+    "entry_halted": false,
+    "entry_halt_reason": null,
+    "exit_latched": false,
+    "exit_latch_reason": null,
+    "exit_started_at_ms": null,
+    "short_pos_btc": "-0.1",
+    "prot_pos_btc": "0.1",
+    "available_prot_btc": "0.1",
+    "reserved_short_btc": "0.1",
+    "tp": {
+     "substate": "TP_ACTIVE",
+     "active_limit_price_btc": "0.0003",
+     "active_remaining_btc": "0.1",
+     "order_status": "OPEN"
+    },
+    "residual": {
+     "status": "NONE",
+     "unmatched_prot_qty_btc": "0",
+     "unmatched_prot_cost_btc": "0",
+     "recovery_btc": "0"
+    },
+    "open_or_unknown_commands": [],
+    "alerts": [],
+    "ledger": {
+     "schema": "astra_exec_ledger@1.2.0",
+     "entry": {
+      "ep_filled_btc": "0.1",
+      "es_filled_btc": "0.1",
+      "matched_qty_btc": "0.1",
+      "unmatched_prot_qty_btc": "0",
+      "matched_net_credit_btc": "0.00026375",
+      "unmatched_prot_cost_btc": "0"
+     },
+     "accounting": {
+      "cashflow_btc": "0.00026375",
+      "open_entry_credit_btc": "0.00026375",
+      "realized_closed_pnl_btc": "0",
+      "unmatched_prot_cost_btc": "0",
+      "episode_total_realized_pnl_btc": "0",
+      "unrealized_mark_pnl_btc": "0.00004375",
+      "unrealized_executable_pnl_btc": "0.00001375",
+      "total_mtm_mark_pnl_btc": "0.00004375",
+      "total_mtm_executable_pnl_btc": "0.00001375",
+      "valuation": {
+       "preferred_basis": "MARK",
+       "mark_available": true,
+       "executable_available": true,
+       "valuation_asof_ms": 1795615198000,
+       "spot_usd": "61240.5",
+       "stale": false,
+       "missing_reasons": []
+      },
+      "settlement_pnl_btc": "0",
+      "actual_fees_btc": "0.00004625",
+      "estimated_fees_btc": "0.00004625"
+     },
+     "two_stage_settlement": {
+      "stage1_rows": [],
+      "stage2_delivery_rows": [],
+      "other_adjustment_rows": []
+     }
+    },
+    "decided_at_ms": 1795614000000
+   },
+   "history_episodes": [],
+   "capital_policy": {
+    "entry_armed": false,
+    "entry_paused": true,
+    "budget_cap_btc": "0.03",
+    "max_qty_btc": "0.1",
+    "effective_budget_btc": "0.0287"
+   }
+  },
+  "locked_unfilled": {
+   "schema": "astra_exec_status@1.0.0",
+   "mode": "LIVE",
+   "writes_enabled": true,
+   "writes_disabled_reason": null,
+   "manual_takeover_required": false,
+   "generated_at_ms": 1795615200000,
+   "facts_asof_ms": 1795615198000,
+   "stale_after_ms": 15000,
+   "stale": false,
+   "status_age_ms": 1000,
+   "facts_age_ms": 3000,
+   "health": "OK",
+   "venue_connected": true,
+   "last_error": null,
+   "subaccount_id": "sim-sub-01",
+   "account": {
+    "spot_usd": "61240.5",
+    "equity_btc": "0.0512",
+    "balance_btc": "0.0507",
+    "available_funds_btc": "0.0391",
+    "initial_margin_btc": "0.0098",
+    "maintenance_margin_btc": "0.0074",
+    "margin_buffer_ratio": "6.92"
+   },
+   "slot_occupancy": {
+    "active_count": 0,
+    "max_active": 1,
+    "occupied": false
+   },
+   "locked_unfilled_hands": [
+    {
+     "dossier_id": "Deribit_BTC_20261126T080000Z",
+     "hand_id": "hand_3f9a0c41d2b7e8a5c6f10b2d",
+     "tracker_episode_id": "lce_111111111111111111111111",
+     "side": "put",
+     "short_instrument": "BTC-26NOV26-58000-P",
+     "long_instrument": "BTC-26NOV26-57000-P",
+     "short_strike_usd": 58000,
+     "long_strike_usd": 57000,
+     "expiry_ms": 1795680000000,
+     "locked_at_ms": 1795614010000,
+     "decided_at_ms": 1795614000000,
+     "stage_label": "新开仓已暂停",
+     "reason_text": "新开仓已暂停（entry_armed=false）：出现 Accept 也不会自动开仓。"
+    }
+   ],
+   "active_episode": null,
+   "history_episodes": [],
+   "capital_policy": {
+    "entry_armed": false,
+    "entry_paused": true,
+    "budget_cap_btc": "0",
+    "max_qty_btc": "0.1",
+    "effective_budget_btc": "0"
    }
   }
  }

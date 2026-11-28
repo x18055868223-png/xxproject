@@ -169,6 +169,8 @@ def _row_to_episode(row: sqlite3.Row) -> EpisodeState:
         contract_hash=row["contract_hash"],
         phase=_legacy_phase_map(str(row["phase"])),
         created_at_ms=int(row["created_at_ms"]),
+        decision_id=str(_row_col(row, "decision_id", "")),
+        decision_sha256=str(_row_col(row, "decision_sha256", "")),
         auth_epoch=int(_row_col(row, "auth_epoch", 0)),
         target_qty_btc=D(_row_col(row, "target_qty_btc", "0.1")),
         min_net_credit_per_btc=D(_row_col(row, "min_net_credit_per_btc", "0.0008")),
@@ -350,6 +352,8 @@ class ExecutionStore:
                 phase TEXT NOT NULL,
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL,
+                decision_id TEXT NOT NULL DEFAULT '',
+                decision_sha256 TEXT NOT NULL DEFAULT '',
                 auth_epoch INTEGER NOT NULL DEFAULT 0,
                 target_qty_btc TEXT NOT NULL DEFAULT '0.1',
                 min_net_credit_per_btc TEXT NOT NULL DEFAULT '0.0008',
@@ -447,6 +451,8 @@ class ExecutionStore:
         """Idempotently add v1.2 columns to pre-existing DBs while preserving all historical rows & events."""
         existing = {str(r["name"]) for r in self.conn.execute("PRAGMA table_info(episodes)").fetchall()}
         migrations = (
+            ("decision_id", "TEXT NOT NULL DEFAULT ''"),
+            ("decision_sha256", "TEXT NOT NULL DEFAULT ''"),
             ("auth_epoch", "INTEGER NOT NULL DEFAULT 0"),
             ("target_qty_btc", "TEXT NOT NULL DEFAULT '0.1'"),
             ("min_net_credit_per_btc", "TEXT NOT NULL DEFAULT '0.0008'"),
@@ -467,6 +473,15 @@ class ExecutionStore:
         for col, ddl in migrations:
             if col not in existing:
                 self.conn.execute(f"ALTER TABLE episodes ADD COLUMN {col} {ddl};")
+        for idx_sql in (
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_episodes_p5_ep_id_uniq ON episodes(p5_episode_id) WHERE p5_episode_id != '';",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_episodes_decision_id_uniq ON episodes(decision_id) WHERE decision_id != '';",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_episodes_decision_sha256_uniq ON episodes(decision_sha256) WHERE decision_sha256 != '';",
+        ):
+            try:
+                self.conn.execute(idx_sql)
+            except sqlite3.IntegrityError:
+                pass
 
     def _begin_write(self) -> None:
         if self.read_only:
@@ -827,15 +842,21 @@ class ExecutionStore:
             ).fetchone()["cnt"]
             if active_cnt > 0:
                 raise EpisodeCreationError("MAX_EPISODES_ACTIVE_OR_UNSETTLED")
-            if self.conn.execute("SELECT 1 FROM episodes WHERE hand_id=?", (ep.hand_id,)).fetchone():
-                raise EpisodeCreationError("DUPLICATE_HAND_EPISODE")
+            if self.has_consumed_decision(
+                hand_id=ep.hand_id,
+                p5_episode_id=ep.p5_episode_id,
+                contract_hash=ep.contract_hash,
+                decision_id=ep.decision_id,
+                decision_sha256=ep.decision_sha256,
+            ):
+                raise EpisodeCreationError("DUPLICATE_DECISION_EPISODE")
 
             self.conn.execute(
                 """
                 INSERT INTO episodes (
                     episode_id, env, subaccount_id, dossier_id, hand_id, p5_episode_id, side,
                     short_instrument, long_instrument, short_strike_usd, long_strike_usd, expiry_ms,
-                    contract_hash, phase, created_at_ms, updated_at_ms,
+                    contract_hash, phase, created_at_ms, updated_at_ms, decision_id, decision_sha256,
                     auth_epoch, target_qty_btc, min_net_credit_per_btc, max_zero_rec_ep_outlay_btc,
                     effective_budget_at_entry_btc, margin_model_at_entry, entry_spot_usd,
                     decided_at_ms, link_recorded_at_ms, c_decision_ref_btc, estimated_abort_loss_at_ep_btc,
@@ -850,7 +871,7 @@ class ExecutionStore:
                     next_cmd_seq, last_entry_attempt_ms, entry_attempts, last_rx_attempt_ms,
                     rx_attempts, last_lx_attempt_ms, alerts_json
                 ) VALUES (
-                    ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
+                    ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
                     ?,?,?,?,?,?,?,
                     ?,?,?,?,
                     ?,?,?,?,?,
@@ -881,6 +902,8 @@ class ExecutionStore:
                     ep.phase.value,
                     ep.created_at_ms,
                     ep.created_at_ms,
+                    ep.decision_id,
+                    ep.decision_sha256,
                     ep.auth_epoch,
                     dec_str(ep.target_qty_btc),
                     dec_str(ep.min_net_credit_per_btc),
@@ -934,8 +957,45 @@ class ExecutionStore:
             self.conn.execute("ROLLBACK;")
             raise
 
+    def has_consumed_decision(
+        self,
+        *,
+        hand_id: str,
+        p5_episode_id: str = "",
+        contract_hash: str = "",
+        decision_id: str = "",
+        decision_sha256: str = "",
+    ) -> bool:
+        """Check whether any non-empty decision/hand/contract identifier has already been consumed (active or settled)."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        for col, val in (
+            ("hand_id", hand_id),
+            ("p5_episode_id", p5_episode_id),
+            ("contract_hash", contract_hash),
+            ("decision_id", decision_id),
+            ("decision_sha256", decision_sha256),
+        ):
+            if val:
+                clauses.append(f"{col} = ?")
+                params.append(val)
+        if not clauses:
+            return False
+        sql = f"SELECT 1 FROM episodes WHERE {' OR '.join(clauses)} LIMIT 1"
+        return self.conn.execute(sql, tuple(params)).fetchone() is not None
+
     def has_consumed_hand(self, hand_id: str) -> bool:
-        return self.conn.execute("SELECT 1 FROM episodes WHERE hand_id=?", (hand_id,)).fetchone() is not None
+        return self.has_consumed_decision(hand_id=hand_id)
+
+    def list_settled_episodes(self, *, limit: int = 200) -> list[EpisodeState]:
+        return [ep for ep, _ in self.list_settled_episodes_with_updated_at(limit=limit)]
+
+    def list_settled_episodes_with_updated_at(self, *, limit: int = 200) -> list[tuple[EpisodeState, int]]:
+        rows = self.conn.execute(
+            "SELECT * FROM episodes WHERE cashflow_settled = 1 ORDER BY updated_at_ms DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [(_row_to_episode(r), int(r["updated_at_ms"])) for r in rows]
 
     def get_active_episode(self) -> EpisodeState | None:
         row = self.conn.execute(
@@ -1491,8 +1551,10 @@ class ExecutionStore:
         close_short_qty = ZERO
         close_short_gross = ZERO
         close_short_fee = ZERO
+        tp_qty = ZERO
         tp_gross = ZERO
         tp_fee = ZERO
+        rx_qty = ZERO
         rx_gross = ZERO
         rx_fee = ZERO
         lx_qty = ZERO
@@ -1562,12 +1624,14 @@ class ExecutionStore:
                 close_short_qty += qty
                 close_short_gross += gross_notional
                 close_short_fee += effective_fee
+                tp_qty += qty
                 tp_gross += gross_notional
                 tp_fee += effective_fee
             elif purpose == "RX":
                 close_short_qty += qty
                 close_short_gross += gross_notional
                 close_short_fee += effective_fee
+                rx_qty += qty
                 rx_gross += gross_notional
                 rx_fee += effective_fee
             elif purpose == "LX":
@@ -1714,31 +1778,111 @@ class ExecutionStore:
                     unmatched_realized = ZERO
                 episode_total_realized_pnl = (realized_trade_closed_pnl + unmatched_realized + adjustment_cashflow).quantize(SAT)
 
+        net_trade_cashflow = (
+            (es_gross_credit - es_fee)
+            - (ep_gross_cost + ep_fee)
+            - (close_short_gross + close_short_fee)
+            + lx_net_total
+            + settlement_cashflow
+            + adjustment_cashflow
+        )
+
+        open_legs_mark_value: Decimal | None = None
+        open_legs_exec_value: Decimal | None = None
+        total_mtm_mark_pnl: Decimal | None = None
+        total_mtm_exec_pnl: Decimal | None = None
         unrealized_mark_pnl: Decimal | None = None
         unrealized_exec_pnl: Decimal | None = None
+        missing_reasons: list[str] = []
+
+        def _add_missing(code: str) -> None:
+            if code not in missing_reasons:
+                missing_reasons.append(code)
+
         if not has_settled_expiry and (open_short_qty > ZERO or open_prot_qty > ZERO):
-            if facts is not None:
+            if facts is None:
+                _add_missing("facts_unavailable")
+            elif facts.api_error is not None:
+                _add_missing("facts_api_error")
+            else:
                 sb = facts.short_book
                 lb = facts.long_book
-                if sb and lb and sb.mark_price is not None and lb.mark_price is not None:
-                    unrealized_mark_pnl = (open_prot_qty * lb.mark_price - open_short_qty * sb.mark_price).quantize(SAT)
-                if open_short_qty == ZERO:
-                    if lb and lb.status in {BookStatus.OK, BookStatus.EMPTY_SIDE} and facts.long_spec is not None:
+                need_short = open_short_qty > ZERO
+                need_long = open_prot_qty > ZERO
+
+                short_mark_ok = (not need_short) or (sb is not None and sb.mark_price is not None and sb.mark_price >= ZERO)
+                long_mark_ok = (not need_long) or (lb is not None and lb.mark_price is not None and lb.mark_price >= ZERO)
+                if need_short and not short_mark_ok:
+                    _add_missing("short_mark_missing")
+                if need_long and not long_mark_ok:
+                    _add_missing("long_mark_missing")
+                if short_mark_ok and long_mark_ok:
+                    s_mark = sb.mark_price if (need_short and sb is not None and sb.mark_price is not None) else ZERO
+                    l_mark = lb.mark_price if (need_long and lb is not None and lb.mark_price is not None) else ZERO
+                    open_legs_mark_value = (open_prot_qty * l_mark - open_short_qty * s_mark).quantize(SAT)
+                    total_mtm_mark_pnl = (net_trade_cashflow + open_legs_mark_value).quantize(SAT)
+                    unrealized_mark_pnl = (total_mtm_mark_pnl - episode_total_realized_pnl).quantize(SAT)
+
+                short_ask_ok = (not need_short) or (sb is not None and sb.status != BookStatus.DATA_GAP and sb.ask_price is not None)
+                short_spec_ok = (not need_short) or (facts.short_spec is not None)
+                long_bid_ok = (not need_long) or (lb is not None and lb.status in {BookStatus.OK, BookStatus.EMPTY_SIDE})
+                long_spec_ok = (not need_long) or (facts.long_spec is not None)
+                if need_short and not short_ask_ok:
+                    _add_missing("short_ask_missing")
+                if need_short and not short_spec_ok:
+                    _add_missing("short_spec_missing")
+                if need_long and not long_bid_ok:
+                    _add_missing("long_bid_missing")
+                if need_long and not long_spec_ok:
+                    _add_missing("long_spec_missing")
+                if short_ask_ok and short_spec_ok and long_bid_ok and long_spec_ok:
+                    buy_cost = ZERO
+                    if need_short and sb is not None and sb.ask_price is not None and facts.short_spec is not None:
+                        buy_cost = sb.ask_price * open_short_qty + option_trade_fee_btc(
+                            sb.ask_price, open_short_qty, facts.short_spec
+                        )
+                    sell_net = ZERO
+                    if need_long and lb is not None and facts.long_spec is not None:
                         bid_val = (lb.bid_price or ZERO) * open_prot_qty
                         est_lx_fee = option_trade_fee_btc(lb.bid_price, open_prot_qty, facts.long_spec) if lb.bid_price else ZERO
-                        unrealized_exec_pnl = (bid_val - est_lx_fee).quantize(SAT)
-                elif (
-                    sb
-                    and sb.ask_price is not None
-                    and lb
-                    and lb.status in {BookStatus.OK, BookStatus.EMPTY_SIDE}
-                    and facts.short_spec is not None
-                    and facts.long_spec is not None
-                ):
-                    buy_cost = sb.ask_price * open_short_qty + option_trade_fee_btc(sb.ask_price, open_short_qty, facts.short_spec)
-                    sell_val = (lb.bid_price or ZERO) * open_prot_qty
-                    sell_fee = option_trade_fee_btc(lb.bid_price, open_prot_qty, facts.long_spec) if lb.bid_price else ZERO
-                    unrealized_exec_pnl = (sell_val - sell_fee - buy_cost).quantize(SAT)
+                        sell_net = bid_val - est_lx_fee
+                    open_legs_exec_value = (sell_net - buy_cost).quantize(SAT)
+                    total_mtm_exec_pnl = (net_trade_cashflow + open_legs_exec_value).quantize(SAT)
+                    unrealized_exec_pnl = (total_mtm_exec_pnl - episode_total_realized_pnl).quantize(SAT)
+
+        sb_val = facts.short_book if facts is not None else None
+        lb_val = facts.long_book if facts is not None else None
+        open_book_timestamps: list[int] = []
+        if open_short_qty > ZERO and sb_val is not None and sb_val.timestamp_ms > 0:
+            open_book_timestamps.append(int(sb_val.timestamp_ms))
+        if open_prot_qty > ZERO and lb_val is not None and lb_val.timestamp_ms > 0:
+            open_book_timestamps.append(int(lb_val.timestamp_ms))
+        valuation_asof_ms: int | None = (
+            min(open_book_timestamps)
+            if open_book_timestamps
+            else (int(facts.asof_ms) if facts is not None and facts.asof_ms > 0 else None)
+        )
+        valuation = {
+            "preferred_basis": (
+                "mark_price"
+                if unrealized_mark_pnl is not None
+                else ("executable_book" if unrealized_exec_pnl is not None else None)
+            ),
+            "mark_available": unrealized_mark_pnl is not None,
+            "executable_available": unrealized_exec_pnl is not None,
+            "valuation_asof_ms": valuation_asof_ms,
+            "short_mark_btc": dec_str(sb_val.mark_price) if (sb_val is not None and sb_val.mark_price is not None) else None,
+            "short_bid_btc": dec_str(sb_val.bid_price) if (sb_val is not None and sb_val.bid_price is not None) else None,
+            "short_ask_btc": dec_str(sb_val.ask_price) if (sb_val is not None and sb_val.ask_price is not None) else None,
+            "short_book_asof_ms": int(sb_val.timestamp_ms) if (sb_val is not None and sb_val.timestamp_ms > 0) else None,
+            "long_mark_btc": dec_str(lb_val.mark_price) if (lb_val is not None and lb_val.mark_price is not None) else None,
+            "long_bid_btc": dec_str(lb_val.bid_price) if (lb_val is not None and lb_val.bid_price is not None) else None,
+            "long_ask_btc": dec_str(lb_val.ask_price) if (lb_val is not None and lb_val.ask_price is not None) else None,
+            "long_book_asof_ms": int(lb_val.timestamp_ms) if (lb_val is not None and lb_val.timestamp_ms > 0) else None,
+            "spot_usd": dec_str(facts.spot_usd) if (facts is not None and facts.spot_usd > ZERO) else None,
+            "stale": bool(facts is None or facts.api_error is not None),
+            "missing_reasons": missing_reasons,
+        }
 
         settlement_crosscheck = None
         if has_settled_expiry and settlement_price_usd is not None and settlement_price_usd > ZERO:
@@ -1832,6 +1976,13 @@ class ExecutionStore:
             "entry": {
                 "ep_filled_btc": dec_str(ep_qty),
                 "es_filled_btc": dec_str(es_qty),
+                "open_short_qty_btc": dec_str(open_short_qty),
+                "open_prot_qty_btc": dec_str(open_prot_qty),
+                "avg_ep_price_btc": dec_str((ep_gross_cost / ep_qty).quantize(SAT)) if ep_qty > ZERO else None,
+                "avg_es_price_btc": dec_str((es_gross_credit / es_qty).quantize(SAT)) if es_qty > ZERO else None,
+                "avg_tp_price_btc": dec_str((tp_gross / tp_qty).quantize(SAT)) if tp_qty > ZERO else None,
+                "avg_rx_price_btc": dec_str((rx_gross / rx_qty).quantize(SAT)) if rx_qty > ZERO else None,
+                "avg_lx_price_btc": dec_str((lx_gross / lx_qty).quantize(SAT)) if lx_qty > ZERO else None,
                 "matched_qty_btc": dec_str(matched_qty),
                 "unmatched_prot_qty_btc": dec_str(unmatched_prot_qty),
                 "matched_short_proceeds_btc": dec_str(matched_short_gross),
@@ -1847,8 +1998,13 @@ class ExecutionStore:
                 "unmatched_prot_cost_btc": dec_str(unmatched_prot_cost),
                 "unmatched_prot_recovery_btc": dec_str(unmatched_prot_net_recovery),
                 "episode_total_realized_pnl_btc": dec_str(episode_total_realized_pnl),
+                "open_legs_mark_value_btc": dec_str(open_legs_mark_value),
+                "open_legs_executable_value_btc": dec_str(open_legs_exec_value),
+                "total_mtm_mark_pnl_btc": dec_str(total_mtm_mark_pnl),
+                "total_mtm_executable_pnl_btc": dec_str(total_mtm_exec_pnl),
                 "unrealized_mark_pnl_btc": dec_str(unrealized_mark_pnl),
                 "unrealized_executable_pnl_btc": dec_str(unrealized_exec_pnl),
+                "valuation": valuation,
                 "settlement_pnl_btc": dec_str(settlement_cashflow),
                 "tp_spend_ex_fee_btc": dec_str(tp_gross),
                 "tp_fees_btc": dec_str(tp_fee),

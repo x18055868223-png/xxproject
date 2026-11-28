@@ -939,6 +939,7 @@ class P5DecisionContract:
     entry_revalidated_at_ms: int | None = None
     entry_revalidated_hand_id: str | None = None
     entry_revalidated_contract_hash: str | None = None
+    shadow_terminal_excluded: bool = False
     facts_readable: bool = True
     read_error: str | None = None
 
@@ -1036,6 +1037,8 @@ class EpisodeState:
     contract_hash: str
     phase: LifecyclePhase
     created_at_ms: int
+    decision_id: str = ""
+    decision_sha256: str = ""
     auth_epoch: int = 0
     target_qty_btc: Decimal = Decimal("0.1")
     min_net_credit_per_btc: Decimal = Decimal("0.0008")

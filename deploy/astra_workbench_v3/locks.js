@@ -88,13 +88,93 @@ const GATE_CN = { STRUCTURE_BLOCKED: "FMZ 空间门关闭（仅参考）", STRUC
 const btcText = (v, d = 5) => (isNum(v) ? `${v < 0 ? "−" : ""}${Math.abs(v).toFixed(d).replace(/0+$/, "").replace(/\.$/, "")} BTC` : "—");
 const signedBtc = (v, d = 5) => (isNum(v) ? `${v > 0 ? "+" : ""}${btcText(v, d)}` : "—");
 const signedPct = (v, d = 2) => (isNum(v) ? `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v).toFixed(d)}%` : "—");
+const numOrNull = (v) => {
+  if (typeof v === "boolean" || v == null || v === "") return null;
+  const n = typeof v === "number" ? v : Number(String(v).trim());
+  return Number.isFinite(n) ? n : null;
+};
+const fmtQty = (v) => {
+  const n = numOrNull(v);
+  return n === null ? "—" : n.toFixed(6).replace(/0+$/, "").replace(/\.$/, "");
+};
+
+const LIVE_MODES = new Set(["LIVE", "MAINNET"]);
+
+export function isLiveFilledEpisode(e) {
+  const le = e?.live_execution;
+  if (!le || typeof le !== "object") return false;
+  const mode = String(le.mode || le.env || "").trim().toUpperCase();
+  if (!LIVE_MODES.has(mode)) return false;
+  return (
+    Number(le.ep_filled_btc) > 0
+    || Number(le.es_filled_btc) > 0
+    || Number(le.matched_qty_btc) > 0
+    || le.has_real_fill === true
+  );
+}
+
+export function isLiveEpisodeActive(e) {
+  return isLiveFilledEpisode(e) && e.live_execution.cashflow_settled !== true;
+}
+
+export function liveTrackingEpisodes(episodes) {
+  return (Array.isArray(episodes) ? episodes : []).filter(isLiveFilledEpisode);
+}
 
 export function contractTitle(c = {}) {
   const side = SIDE_CN[c.side] || "价差";
   return `${side} 卖 ${usd(c.short_strike_usd)} / 买 ${usd(c.long_strike_usd)}`;
 }
 
+function liveSettledLabel(le) {
+  const exit = String(le.actual_exit_reason || "").toUpperCase();
+  const latch = String(le.exit_latch_reason || "").toUpperCase();
+  const outcome = String(le.terminal_outcome || "").toUpperCase();
+  if (exit === "TP_FILLED_AND_EXPIRY_SETTLED") return "已结清 · 止盈及到期";
+  if (exit === "TP_FILLED_EARLY_EXIT" || exit === "TP" || exit === "TP_FILLED" || exit === "EARLY_FLAT_TP") return "已结清 · 止盈";
+  if (exit === "AI_REVOKE_EXIT" || latch === "AI_REVOKE" || exit === "AI_REVOKE") return "已结清 · REVOKE";
+  if (exit === "OPERATOR_EXIT_ALL" || latch === "OPERATOR_EXIT_ALL") return "已结清 · 强平";
+  if (exit === "NAKED_SHORT_BREACH_EXIT" || latch === "NAKED_SHORT_BREACH") return "已结清 · 纠错退出";
+  if (exit === "LONG_ONLY_ABORT_EXIT") return "已结清 · 建仓中止";
+  if (exit === "NATURAL_EXPIRY_SETTLED" || outcome === "EXPIRY_SETTLED" || exit === "EXPIRY_SETTLED") return "已结清 · 到期";
+  if (outcome === "EARLY_FLAT_SETTLED") return latch ? "已结清 · 提前平仓" : "已结清 · 止盈";
+  return "已结清";
+}
+
 function episodeState(e) {
+  const le = e?.live_execution;
+  if (le && typeof le === "object") {
+    if (le.cashflow_settled === true) {
+      const text = liveSettledLabel(le);
+      return { text, tone: text.includes("REVOKE") || text.includes("强平") ? "" : "ok", why: "" };
+    }
+    const phase = String(le.phase || "").toUpperCase();
+    const shortOpen = (numOrNull(le.short_pos_btc) || 0) !== 0 || le.short_liability_cleared === false;
+    if (le.exit_latched && shortOpen && !le.short_liability_cleared) {
+      const text = le.exit_latch_reason === "AI_REVOKE" ? "REVOKE 退出中"
+        : le.exit_latch_reason === "OPERATOR_EXIT_ALL" ? "强平退出中" : "退出中";
+      return { text, tone: "bad", why: "" };
+    }
+    if (phase === "EXPIRY_PENDING" || phase === "EXPIRED_PENDING_SETTLEMENT") {
+      return { text: "已到期 · 待交割落账", tone: "warn", why: "" };
+    }
+    if (le.short_liability_cleared === true && le.inventory_cleared !== true) {
+      const hold = le.residual?.status === "RESIDUAL_HOLD";
+      return { text: hold ? "短腿已清 · 保护腿持有" : "短腿已清 · 回收保护腿", tone: "", why: "" };
+    }
+    if (le.short_liability_cleared === true && le.inventory_cleared === true) {
+      return { text: "库存已清 · 待交割落账", tone: "", why: "" };
+    }
+    if (phase === "ENTRY") {
+      const epF = numOrNull(le.ep_filled_btc) || 0;
+      const esF = numOrNull(le.es_filled_btc) || 0;
+      return { text: epF > 0 && esF <= 0 ? "建仓中 · 保护腿部分成交" : "建仓中", tone: "ok", why: "" };
+    }
+    if (phase === "TP_MANAGED" || phase === "ENTRY_CLOSED") {
+      return { text: "持仓 · 止盈托管", tone: "ok", why: "" };
+    }
+    return { text: STATUS_CN[e.status] || "实盘追踪中", tone: "ok", why: "" };
+  }
   const text = STATUS_CN[e.status] || "状态未知";
   const tone = e.status === "active" ? "ok" : e.status in STATUS_CN ? "" : "bad";
   const why = e.status === "stopped" && e.stop_reason !== "expired" ? STOP_CN[e.stop_reason] || "" : "";
@@ -133,7 +213,7 @@ function protocolChip(status, extraCls = "") {
   return null;
 }
 
-function aiMgmtChips(mgmt) {
+function aiMgmtChips(mgmt, { liveMode = false } = {}) {
   if (!mgmt) return [];
   const chips = [];
   const sm = mgmt.shadow_management || {};
@@ -150,7 +230,7 @@ function aiMgmtChips(mgmt) {
   const protoStatus = mgmt.protocol_status ?? sm.protocol_status ?? mgmt.latest_review?.protocol_status;
   const pChip = protocolChip(protoStatus, "ld-mgmt-chip");
   if (pChip) chips.push(pChip);
-  if (mgmt.exit_terminal || sm.exit_terminal || mgmt.exit_state === "SHADOW_EXITED" || sm.exit_state === "SHADOW_EXITED") {
+  if (!liveMode && (mgmt.exit_terminal || sm.exit_terminal || mgmt.exit_state === "SHADOW_EXITED" || sm.exit_state === "SHADOW_EXITED")) {
     chips.push(h("span", { class: "chip warn ld-mgmt-chip", text: "影子已退出" }));
   }
   return chips;
@@ -165,7 +245,8 @@ export function visibleLocks(episodes, { selected, showAll = false, limit = LOCK
   const all = episodes.slice().sort((a, b) => (b.created_at_ms || 0) - (a.created_at_ms || 0));
   if (showAll || all.length <= limit) return { rows: all, hidden: 0 };
   const recent = new Set(all.slice(0, limit).map((e) => e.episode_id));
-  const rows = all.filter((e) => recent.has(e.episode_id) || e.status === "active" || e.episode_id === selected);
+  const isAct = (e) => (isLiveFilledEpisode(e) ? isLiveEpisodeActive(e) : e.status === "active");
+  const rows = all.filter((e) => recent.has(e.episode_id) || isAct(e) || e.episode_id === selected);
   return { rows, hidden: all.length - rows.length };
 }
 
@@ -179,6 +260,7 @@ export function lockList(episodes, { selected, onOpen, renderDetail, showAll = f
   for (const e of rows) {
     const c = e.contract || {};
     const st = episodeState(e);
+    const liveMode = Boolean(e.live_execution);
     const open = selected === e.episode_id;
     const tr = h("tr", { id: `lock-${e.episode_id}`, class: `lock-row${open ? " sel" : ""}`, tabindex: 0, "aria-expanded": String(open),
       "aria-label": `${contractTitle(c)}，${open ? "收起" : "展开"}锁定对照`,
@@ -189,10 +271,10 @@ export function lockList(episodes, { selected, onOpen, renderDetail, showAll = f
           text: e.ai_shadow ? (e.ai_shadow.model ? `AI · ${e.ai_shadow.model}` : "AI") : "用户" }),
         e.verification_id ? h("span", { class: "chip verified", title: "由 Decision Path 核验结论创建", text: "经核验" }) : null),
       h("td", { class: "n", text: clock(c.expiry_ms) }),
-      h("td", {}, h("span", { class: `chip ${st.tone}`, text: st.text }), st.why ? h("span", { class: "muted small", text: ` ${st.why}` }) : null, ...aiMgmtChips(e.ai_dossier_management)),
-      h("td", {}, outcomeChip(e.outcome)),
+      h("td", {}, h("span", { class: `chip ${st.tone}`, text: st.text }), st.why ? h("span", { class: "muted small", text: ` ${st.why}` }) : null, ...aiMgmtChips(e.ai_dossier_management, { liveMode })),
+      h("td", {}, outcomeChip(e.outcome, e)),
       h("td", { class: "n", text: clock(e.created_at_ms) }),
-      h("td", { class: "n", text: `${e.point_count ?? 0} 点${e.gap_count ? `，缺口 ${e.gap_count}` : ""}` }),
+      h("td", { class: "n", text: liveMode && e.synthesized ? "实盘直连" : `${e.point_count ?? 0} 点${e.gap_count ? `，缺口 ${e.gap_count}` : ""}` }),
       h("td", { class: "n", text: clock(e.latest_decision_asof_ms) }));
     tb.append(tr);
     if (open) tb.append(h("tr", { class: "lock-detail-row" }, h("td", { colspan: 7 }, renderDetail(e))));
@@ -218,10 +300,40 @@ const OUTCOME_BASIS = {
   shadow_exit_frozen: "按撤销时冻结双腿影子报价",
   shadow_exit_indicative_only: "指示估值 · 非实盘",
   shadow_exit_unpriced: "退出价不可核实",
+  live_realized: "实盘已实现盈亏",
+  live_unrealized_mark: "实盘净未实现盈亏（标记价）",
+  live_unrealized_executable: "实盘净未实现盈亏（可执行盘口，含预估平仓费）",
+  live_valuation_stale: "实时估值或执行状态已过期",
+  live_valuation_missing: "实时估值报价缺失",
 };
 const FALLBACK_CN = { credit_missing: "到期结算无法计算（锁定时信用缺失）", delivery_unavailable: "交割价未取得",
   settlement_pending: "到期结算尚未完成" };
-function outcomeChip(o) {
+function outcomeChip(o, e = null) {
+  const le = e?.live_execution;
+  if (le || o?.basis?.startsWith("live_")) {
+    const basis = o?.basis;
+    if (basis === "live_valuation_stale") {
+      return h("span", { class: "chip warn", text: "估值滞后", title: OUTCOME_BASIS.live_valuation_stale });
+    }
+    if (basis === "live_valuation_missing") {
+      const reasons = (o?.missing_reasons || le?.valuation?.missing_reasons || []).join("、");
+      return h("span", { class: "chip warn", text: "估值缺失", title: reasons || OUTCOME_BASIS.live_valuation_missing });
+    }
+    const val = numOrNull(o?.pnl_btc)
+      ?? (basis === "live_realized" ? numOrNull(o?.realized_pnl_btc ?? le?.realized_pnl_btc)
+        : basis === "live_unrealized_executable" ? numOrNull(o?.unrealized_executable_pnl_btc ?? le?.unrealized_executable_pnl_btc)
+        : numOrNull(o?.unrealized_mark_pnl_btc ?? le?.unrealized_mark_pnl_btc));
+    if (val === null) {
+      return h("span", { class: "chip warn", text: "估值缺失", title: OUTCOME_BASIS.live_valuation_missing });
+    }
+    const tag = basis === "live_realized" ? "已实现"
+      : basis === "live_unrealized_executable" ? "浮动·盘口"
+      : "浮动·标记";
+    const tone = val > 0 ? "ok" : val < 0 ? "bad" : (OUTCOME_TONE[o?.verdict] || "");
+    return h("span", {},
+      h("span", { class: `chip ${tone}`, text: signedBtc(val, 6), title: OUTCOME_BASIS[basis] || "" }),
+      h("span", { class: "muted small", text: ` ${tag}` }));
+  }
   if (!o || !o.verdict) {
     if (o?.basis === "shadow_exit_indicative_only") {
       return h("span", { class: "muted small", text: "指示估值", title: OUTCOME_BASIS.shadow_exit_indicative_only });
@@ -263,37 +375,51 @@ export function lockDetail(d, { loading, error, session, confirm, onStop, onAskS
   if (error) box.append(h("p", { class: "banner", text: `刷新失败，显示的是上一次读取的结果（${error}）。` }));
 
   const e = d.episode || {};
+  const le = d.live_execution || e.live_execution || null;
   const c = d.fixed_contract || e.contract || {};
   const side = c.side;
   const rows = Object.fromEntries((d.rows || []).map((r) => [r.key, r]));
   const ov = d.overview || {};
   const ref = ov.reference_result || {};
-  const st = episodeState(e);
 
   // header
-  const remaining = isNum(ov.remaining_to_expiry_ms) && ov.remaining_to_expiry_ms > 0 ? `剩余 ${dur(ov.remaining_to_expiry_ms)}` : "已到期";
+  const remaining = le?.cashflow_settled === true ? "已结清"
+    : isNum(ov.remaining_to_expiry_ms) && ov.remaining_to_expiry_ms > 0 ? `剩余 ${dur(ov.remaining_to_expiry_ms)}` : "已到期";
+  const matchedQty = le ? numOrNull(le.matched_qty_btc) : null;
+  const epFilled = le ? (numOrNull(le.ep_filled_btc) || 0) : 0;
+  const esFilled = le ? (numOrNull(le.es_filled_btc) || 0) : 0;
+  const qtyText = le
+    ? (matchedQty && matchedQty > 0 ? `${fmtQty(matchedQty)} BTC` : `保护腿 ${fmtQty(epFilled)} / 短腿 ${fmtQty(esFilled)} BTC`)
+    : `${c.quantity_btc ?? 1} BTC`;
+  const widthPart = isNum(c.width_usd) ? `，宽 ${usd(c.width_usd)} 美元` : "";
+  const execPart = le?.exec_episode_id ? `，执行局 ${le.exec_episode_id}` : "";
+  const timeSpan = le
+    ? `实盘开仓 ${clock(le.entry_started_at_ms ?? get(d, "baseline.asof_ms"))} → 最新 ${clock(le.valuation?.valuation_asof_ms ?? le.updated_at_ms ?? get(d, "latest.asof_ms"))}，${remaining}`
+    : `锁定 ${clock(get(d, "baseline.asof_ms"))} → 最新 ${clock(get(d, "latest.asof_ms"))}，${remaining}`;
   box.append(h("div", { class: "ld-head" },
-    h("h4", { text: `${contractTitle(c)}，宽 ${usd(c.width_usd)} 美元，${c.quantity_btc ?? 1} BTC` }),
-    h("span", { class: "muted", text: `锁定 ${clock(get(d, "baseline.asof_ms"))} → 最新 ${clock(get(d, "latest.asof_ms"))}，${remaining}` }),
+    h("h4", { text: `${contractTitle(c)}${widthPart}，${qtyText}${execPart}` }),
+    h("span", { class: "muted", text: timeSpan }),
     loading ? h("span", { class: "muted", text: "更新中…" }) : null));
   if (e.ai_shadow) {
     const a = e.ai_shadow;
     const hand = `#player-hand/${encodeURIComponent(a.dossier_id)}/${encodeURIComponent(a.hand_id)}`;
     const counter = a.counter_excerpt;
     const actor = a.model ? `AI · ${a.model}` : "AI";
-    const mgmtChips = aiMgmtChips(d.ai_dossier_management || e.ai_dossier_management);
+    const mgmtChips = aiMgmtChips(d.ai_dossier_management || e.ai_dossier_management, { liveMode: Boolean(le) });
     box.append(h("div", { class: "ld-sec small" },
       h("div", { class: "ld-ai-head" },
         h("span", { class: "muted", text: `${actor} · Accept · 发牌 ${clock(a.hand_frozen_at_ms)} · 作答 ${clock(a.decided_at_ms)}` }),
         ...mgmtChips),
       counter ? h("p", { class: "muted", text: `最强反证摘录：${counter}` }) : null,
-      h("p", { class: "muted", text: "理论信用与浮动估值，实际成交未发生。停止追踪只停止观察。" }),
+      h("p", { class: "muted", text: le
+        ? `实盘主网成交 · 执行局 ${le.exec_episode_id || "—"} · 手牌 ${a.hand_id || "—"}（${le.mode || "LIVE"}）`
+        : "理论信用与浮动估值，实际成交未发生。停止追踪只停止观察。" }),
       h("a", { href: hand, class: "dp-jump", onclick: onPlayerAudit ? (ev) => { ev.preventDefault(); onPlayerAudit(a); } : null }, "本局推理审计与卷宗")));
   }
   const mgmtDetail = d.ai_dossier_management;
   const smDetail = mgmtDetail?.shadow_management || mgmtDetail || {};
   const sx = smDetail.shadow_exit || mgmtDetail?.shadow_exit || null;
-  const isShadowExited = Boolean(
+  const isShadowExited = !le && Boolean(
     mgmtDetail?.exit_terminal
     || smDetail.exit_terminal
     || mgmtDetail?.exit_state === "SHADOW_EXITED"
@@ -327,7 +453,7 @@ export function lockDetail(d, { loading, error, session, confirm, onStop, onAskS
           ? " · 网格检查存在数据缺口"
           : " · 未触发";
     const mgmtBox = h("div", { class: "ld-sec small ld-ai-mgmt" },
-      h("h5", { text: "AI 持仓复核与影子管理摘要" }),
+      h("h5", { text: le ? "AI 持仓复核摘要" : "AI 持仓复核与影子管理摘要" }),
       isShadowExited ? h("p", { class: "banner warn", text: "AI 撤销 → 影子已退出（终态）→ 已停止主动追踪" }) : null,
       h("p", { class: "muted num",
         text: `冻结规则固定检查：${checkCount} 次${checkStateText}` }));
@@ -368,7 +494,7 @@ export function lockDetail(d, { loading, error, session, confirm, onStop, onAskS
         })) : null,
         reply ? h("p", { class: "ld-ai-reply", text: reply }) : (revErr ? h("p", { class: "ld-ai-reply muted", text: `复核失败：${revErr}` }) : null)));
     }
-    if (!isShadowExited) {
+    if (!le && !isShadowExited) {
       if (exitStatus === "SIMULATED_BUY_BACK_SHORT") {
         const cost = sm.buyback_cost_btc ?? sm.short_buyback_cost_btc ?? sm.simulated_order?.cost_btc;
         const fee = sm.buyback_fee_btc ?? sm.simulated_order?.fee_btc ?? sm.fees_btc?.buyback;
@@ -386,7 +512,9 @@ export function lockDetail(d, { loading, error, session, confirm, onStop, onAskS
   }
 
   const settlement = d.settlement;
-  if (isShadowExited) {
+  if (le) {
+    box.append(section("现在", liveResultView(le, series, seriesError, d), pathNowView(ov.path_now)));
+  } else if (isShadowExited) {
     box.append(section("影子退出（终态）", shadowExitView(sx, c)));
     box.append(h("details", { class: "ld-more ld-counterfactual" },
       h("summary", { text: "反事实对照：若未撤销持有至到期（仅供研究，不计入本局影子退出盈亏）" }),
@@ -403,30 +531,40 @@ export function lockDetail(d, { loading, error, session, confirm, onStop, onAskS
   }
 
   // The lock-time reasons, re-decided by fixed rules at every sample, and the hold review.
-  if (series?.thesis_ledger) box.append(section(e.ai_shadow ? "工作台对照 · 仅作参考" : "锁定时的依据，现在怎样",
-    ledgerView(series.thesis_ledger, series.hold_review, { session, busy: holdBusy, onHoldReview, aiShadow: Boolean(e.ai_shadow) })));
+  if (series?.thesis_ledger && series.thesis_ledger.status !== "NO_SAMPLES") {
+    box.append(section(e.ai_shadow ? "工作台对照 · 仅作参考" : "锁定时的依据，现在怎样",
+      ledgerView(series.thesis_ledger, series.hold_review, { session, busy: holdBusy, onHoldReview, aiShadow: Boolean(e.ai_shadow) })));
+  }
 
   // 1. at lock (t0)
   const sd = rows["liability.short_distance"] || {};
-  const t0Spot = spotFrom(side, c.short_strike_usd, get(sd, "t0.value"));
+  const t0Spot = (le ? numOrNull(le.entry_spot_usd) : null) ?? spotFrom(side, c.short_strike_usd, get(sd, "t0.value"));
   const t1Spot = spotFrom(side, c.short_strike_usd, get(sd, "t1.value"));
   const be = (ov.baseline_breakeven_usd || []).find(isNum);
   const beRow = rows["liability.baseline_breakeven_1_distance"] || {};
-  const netT0 = ref.entry_after_fee_btc;
-  const width = c.width_usd;
-  const lossAtLongBtc = isNum(netT0) && isNum(c.long_strike_usd) ? netT0 - payoutBtc(side, c.short_strike_usd, c.long_strike_usd, c.long_strike_usd) : null;
-  const maxLossUsd = isNum(netT0) && isNum(width) && isNum(t0Spot) ? width - netT0 * t0Spot : null;
+  const livePartialEpOnly = Boolean(le && !(matchedQty > 0) && epFilled > 0);
+  const netT0 = le ? (matchedQty > 0 ? numOrNull(le.matched_net_credit_btc) : null) : ref.entry_after_fee_btc;
+  const scaleQty = le ? (matchedQty && matchedQty > 0 ? matchedQty : 1) : 1;
+  const width = isNum(c.width_usd) ? c.width_usd : (isNum(c.short_strike_usd) && isNum(c.long_strike_usd) ? Math.abs(c.short_strike_usd - c.long_strike_usd) : null);
+  const lossAtLongBtc = isNum(netT0) && isNum(c.long_strike_usd)
+    ? netT0 - payoutBtc(side, c.short_strike_usd, c.long_strike_usd, c.long_strike_usd) * scaleQty : null;
+  const maxLossUsd = isNum(netT0) && isNum(width) && isNum(t0Spot) ? width * scaleQty - netT0 * t0Spot : null;
+  const liveSettlePrice = numOrNull(d.two_stage_settlement?.crosscheck?.settlement_price_usd ?? d.two_stage_settlement?.delivery_price_usd);
+  const settlePrice = le ? liveSettlePrice : (settlement && settlement.status === "settled" ? settlement.delivery.delivery_price_usd : null);
   const figs = h("div", { class: "figures ld-figs" },
     fig(signedPct(get(sd, "t0.value")), "锁定时短腿距现价", isNum(t0Spot) ? `现价约 ${usd(t0Spot)}` : ""),
     fig(isNum(be) ? usd(be) : "—", "盈亏平衡价（固定）", isNum(get(beRow, "t0.value")) ? `锁定时距现价 ${signedPct(beRow.t0.value)}` : "锁定时未形成"),
-    fig(btcText(netT0), "扣入场费后信用", isNum(ref.entry_credit_btc)
-      ? `信用 ${btcText(ref.entry_credit_btc)}，入场费 ${isNum(ref.entry_fee_btc) ? btcText(ref.entry_fee_btc) : "缺失"}` : "锁定时信用缺失"),
+    fig(btcText(netT0, le ? 6 : 5), le ? "实盘配对净信用" : "扣入场费后信用",
+      le ? (livePartialEpOnly ? "保护腿部分成交，尚未形成卖方价差" : (isNum(netT0) ? `配对量 ${fmtQty(matchedQty)} BTC` : "配对净信用缺失"))
+        : (isNum(ref.entry_credit_btc) ? `信用 ${btcText(ref.entry_credit_btc)}，入场费 ${isNum(ref.entry_fee_btc) ? btcText(ref.entry_fee_btc) : "缺失"}` : "锁定时信用缺失")),
     fig(isNum(maxLossUsd) ? `${usd(maxLossUsd)} 美元` : "—", "最坏到期亏损",
       isNum(lossAtLongBtc) ? (side === "put"
         ? `美元口径近似封顶；按 BTC 计在保护腿处亏 ${btcText(Math.abs(lossAtLongBtc), 4)}，继续下跌 BTC 数还会增加`
         : `美元口径近似封顶；按 BTC 计在保护腿处亏 ${btcText(Math.abs(lossAtLongBtc), 4)}，为 BTC 口径最大值`) : ""));
-  box.append(section("锁定时", figs, payoffChart({ side, ks: c.short_strike_usd, kl: c.long_strike_usd, net: netT0, be, t0Spot, t1Spot,
-    settle: settlement && settlement.status === "settled" ? settlement.delivery.delivery_price_usd : null })));
+  box.append(section(le ? "入场与责任边界" : "锁定时", figs,
+    livePartialEpOnly
+      ? h("p", { class: "muted small", text: "保护腿部分成交，尚未形成卖方价差，暂不绘制双腿到期赔付曲线。" })
+      : payoffChart({ side, ks: c.short_strike_usd, kl: c.long_strike_usd, qty: scaleQty, net: netT0, be, t0Spot, t1Spot, settle: settlePrice })));
 
   // 1a. what the Decision Path verification committed to (limit price, plan when touched)
   const commit = commitmentView(d.verification_commitments, series, { t0: get(d, "baseline.asof_ms") ?? e.created_at_ms,
@@ -434,18 +572,22 @@ export function lockDetail(d, { loading, error, session, confirm, onStop, onAskS
   if (commit) box.append(section("核验时的承诺", commit));
 
   // 1b. the whole path since lock, not just the two ends
-  box.append(section("锁定后过程", series ? processView(series, c, { be })
-    : h("p", { class: "muted small", text: seriesError ? `过程读取失败：${seriesError}` : "正在读取过程…" })));
+  if (!d.synthesized || (series?.points || []).length >= 2) {
+    box.append(section("锁定后过程", series ? processView(series, c, { be })
+      : h("p", { class: "muted small", text: seriesError ? `过程读取失败：${seriesError}` : "正在读取过程…" })));
+  }
 
   // 2. since lock
   const keyRows = ["liability.short_distance", "liability.protection_distance", "liability.baseline_breakeven_1_distance",
     "liability.baseline_breakeven_2_distance", "quote.visible_credit_btc", "quote.net_credit_after_entry_fee_btc",
     "fee.entry_fee_btc"].map((k) => rows[k]).filter(Boolean);
-  const t = h("table", { class: "t compact" }, h("thead", {}, h("tr", {}, ...["项目", "锁定时", "最新", "变化"].map((x) => h("th", { text: x })))));
-  const tb = h("tbody");
-  for (const r of keyRows) tb.append(changeRow(r));
-  t.append(tb);
-  box.append(section("之后的变化（明细）", h("div", { class: "scroll-x" }, t)));
+  if (!d.synthesized || keyRows.length) {
+    const t = h("table", { class: "t compact" }, h("thead", {}, h("tr", {}, ...["项目", "锁定时", "最新", "变化"].map((x) => h("th", { text: x })))));
+    const tb = h("tbody");
+    for (const r of keyRows) tb.append(changeRow(r));
+    t.append(tb);
+    box.append(section("之后的变化（明细）", h("div", { class: "scroll-x" }, t)));
+  }
 
   // 2b. this expiry's structure at lock and now
   const levelRows = (d.rows || []).filter((r) => r.group === "levels");
@@ -476,28 +618,30 @@ export function lockDetail(d, { loading, error, session, confirm, onStop, onAskS
   }
 
   // 4. sampling
-  const p = d.process || {};
-  const gapsByReason = {};
-  for (const g of p.gaps || []) { const k = gapCn(get(g, "gap.reason")); gapsByReason[k] = (gapsByReason[k] || 0) + 1; }
-  const gapText = Object.entries(gapsByReason).map(([k, n]) => `${k} ${n} 次`).join("；");
-  const span = isNum(p.post_lock_span_ms) ? `，锁定后覆盖 ${dur(p.post_lock_span_ms)}` : "";
-  const sampling = [
-    `共记录 ${p.observed_count ?? e.point_count ?? 0} 个点${span}`,
-    isNum(p.max_gap_ms) ? `最长间隔 ${dur(p.max_gap_ms)}` : null,
-    e.gap_count ? `缺口 ${e.gap_count} 次${gapText ? `（${gapText}${e.gap_storage_truncated ? "，部分明细未保留" : ""}）` : ""}` : "没有缺口",
-    get(d, "sampling.collector_error") ? "后台采样出错，最新点可能滞后" : null,
-  ].filter(Boolean).join("；");
-  // With its own sampler thread the cadence is the setting; without it, sampling rides on the refresh cycle.
-  const every = dur(get(d, "sampling.interval_ms") ?? 60000);
-  const cycleMs = isNum(refresh?.total_ms) ? refresh.total_ms + (refresh.loop_wait_s ?? 30) * 1000 : null;
-  const cadence = get(d, "sampling.sampler_thread")
-    ? `由独立采样线程每 ${every}采一次（同时追踪多条或抓取较慢时会略长）`
-    : `设定最短每 ${every}一次，实际随后台刷新进行${cycleMs ? `，最近一轮约 ${Math.round(cycleMs / 1000)} 秒` : ""}`;
-  const r = get(d, "sampling.retention");
-  const keep = r ? `完整证据保留：最近 ${dur(r.full_window_ms)}逐个保留，更早每 ${dur(r.dense_bucket_ms)}留 1 个；结束后 ${dur(r.dense_until_ms)}内每 ${dur(r.dense_bucket_ms)}、${dur(r.sparse_until_ms)}内每 ${dur(r.sparse_bucket_ms)}留 1 个，之后只留锁定时与最后一点，${dur(r.drop_after_ms)}后移除。过程曲线保留每个采样点。`
-    : "";
-  box.append(section("采样过程", h("p", { class: "muted", text: `${sampling}。${cadence}。` }),
-    keep ? h("p", { class: "muted small", text: keep }) : null));
+  if (!d.synthesized) {
+    const p = d.process || {};
+    const gapsByReason = {};
+    for (const g of p.gaps || []) { const k = gapCn(get(g, "gap.reason")); gapsByReason[k] = (gapsByReason[k] || 0) + 1; }
+    const gapText = Object.entries(gapsByReason).map(([k, n]) => `${k} ${n} 次`).join("；");
+    const span = isNum(p.post_lock_span_ms) ? `，锁定后覆盖 ${dur(p.post_lock_span_ms)}` : "";
+    const sampling = [
+      `共记录 ${p.observed_count ?? e.point_count ?? 0} 个点${span}`,
+      isNum(p.max_gap_ms) ? `最长间隔 ${dur(p.max_gap_ms)}` : null,
+      e.gap_count ? `缺口 ${e.gap_count} 次${gapText ? `（${gapText}${e.gap_storage_truncated ? "，部分明细未保留" : ""}）` : ""}` : "没有缺口",
+      get(d, "sampling.collector_error") ? "后台采样出错，最新点可能滞后" : null,
+    ].filter(Boolean).join("；");
+    // With its own sampler thread the cadence is the setting; without it, sampling rides on the refresh cycle.
+    const every = dur(get(d, "sampling.interval_ms") ?? 60000);
+    const cycleMs = isNum(refresh?.total_ms) ? refresh.total_ms + (refresh.loop_wait_s ?? 30) * 1000 : null;
+    const cadence = get(d, "sampling.sampler_thread")
+      ? `由独立采样线程每 ${every}采一次（同时追踪多条或抓取较慢时会略长）`
+      : `设定最短每 ${every}一次，实际随后台刷新进行${cycleMs ? `，最近一轮约 ${Math.round(cycleMs / 1000)} 秒` : ""}`;
+    const r = get(d, "sampling.retention");
+    const keep = r ? `完整证据保留：最近 ${dur(r.full_window_ms)}逐个保留，更早每 ${dur(r.dense_bucket_ms)}留 1 个；结束后 ${dur(r.dense_until_ms)}内每 ${dur(r.dense_bucket_ms)}、${dur(r.sparse_until_ms)}内每 ${dur(r.sparse_bucket_ms)}留 1 个，之后只留锁定时与最后一点，${dur(r.drop_after_ms)}后移除。过程曲线保留每个采样点。`
+      : "";
+    box.append(section("采样过程", h("p", { class: "muted", text: `${sampling}。${cadence}。` }),
+      keep ? h("p", { class: "muted small", text: keep }) : null));
+  }
 
   // 5. how to read
   if ((d.limitations_cn || []).length) {
@@ -506,23 +650,87 @@ export function lockDetail(d, { loading, error, session, confirm, onStop, onAskS
         .replace(/[a-z]+(?:_[a-z]+)+(?:、[a-z]+(?:_[a-z]+)+)*/g, (m) => m.split("、").map(gapCn).join("、")) })))));
   }
 
-  // 6. actions
+  // 6. actions (only for non-live shadow trackers)
   const acts = h("div", { class: "actions" });
-  if (session) {
-    if (e.status === "active") {
-      if (confirm === "stop") acts.append(h("span", { class: "confirm", text: "停止后这条追踪不再采样；之后可以用已记录的点重新开始一条新的追踪。" }),
-        h("button", { class: "btn", type: "button", onclick: onStop }, "确认停止"),
-        h("button", { class: "btn secondary", type: "button", onclick: onCancel }, "取消"));
-      else acts.append(h("button", { class: "btn secondary", type: "button", onclick: onAskStop }, "停止追踪"));
-    } else if (e.status === "stopped" && e.stop_reason !== "expired" && e.stop_reason !== "shadow_revoked_terminal" && !isShadowExited && isNum(c.expiry_ms) && c.expiry_ms > Date.now() && e.latest_snapshot_id) {
-      if (confirm === "relock") acts.append(h("span", { class: "confirm", text: `以最近一点（${clock(e.latest_decision_asof_ms)}）为新的锁定时，开始一条新追踪。` }),
-        h("button", { class: "btn", type: "button", onclick: onRelock }, "确认重新追踪"),
-        h("button", { class: "btn secondary", type: "button", onclick: onCancel }, "取消"));
-      else acts.append(h("button", { class: "btn secondary", type: "button", onclick: () => onRelock("ask") }, "以最近一点重新追踪"));
-    }
-  } else if (e.status === "active") acts.append(h("span", { class: "why", text: "登录后可停止追踪" }));
+  if (!le) {
+    if (session) {
+      if (e.status === "active") {
+        if (confirm === "stop") acts.append(h("span", { class: "confirm", text: "停止后这条追踪不再采样；之后可以用已记录的点重新开始一条新的追踪。" }),
+          h("button", { class: "btn", type: "button", onclick: onStop }, "确认停止"),
+          h("button", { class: "btn secondary", type: "button", onclick: onCancel }, "取消"));
+        else acts.append(h("button", { class: "btn secondary", type: "button", onclick: onAskStop }, "停止追踪"));
+      } else if (e.status === "stopped" && e.stop_reason !== "expired" && e.stop_reason !== "shadow_revoked_terminal" && !isShadowExited && isNum(c.expiry_ms) && c.expiry_ms > Date.now() && e.latest_snapshot_id) {
+        if (confirm === "relock") acts.append(h("span", { class: "confirm", text: `以最近一点（${clock(e.latest_decision_asof_ms)}）为新的锁定时，开始一条新追踪。` }),
+          h("button", { class: "btn", type: "button", onclick: onRelock }, "确认重新追踪"),
+          h("button", { class: "btn secondary", type: "button", onclick: onCancel }, "取消"));
+        else acts.append(h("button", { class: "btn secondary", type: "button", onclick: () => onRelock("ask") }, "以最近一点重新追踪"));
+      }
+    } else if (e.status === "active") acts.append(h("span", { class: "why", text: "登录后可停止追踪" }));
+  }
   if (acts.childNodes.length) box.append(acts);
   return box;
+}
+
+function liveResultView(le, series, seriesError, d) {
+  if (le.cashflow_settled === true) {
+    const realized = numOrNull(le.realized_pnl_btc);
+    const fees = numOrNull(le.actual_fees_btc);
+    const settlePnl = numOrNull(le.settlement_pnl_btc);
+    const cashflow = numOrNull(le.cashflow_btc);
+    const settlePx = numOrNull(d?.two_stage_settlement?.crosscheck?.settlement_price_usd ?? d?.two_stage_settlement?.delivery_price_usd);
+    const spot = settlePx ?? numOrNull(le.valuation?.spot_usd) ?? numOrNull(le.entry_spot_usd);
+    const usdPart = isNum(realized) && isNum(spot)
+      ? `（约 ${realized < 0 ? "−" : "+"}${usd(Math.abs(realized * spot))} 美元）` : "";
+    const exitLabel = liveSettledLabel(le).replace(/^已结清 · /, "");
+    const tradesCount = Array.isArray(d?.trades) ? d.trades.length : 0;
+    const detailParts = [
+      isNum(cashflow) ? `净现金流 ${signedBtc(cashflow, 6)}` : null,
+      tradesCount ? `实际成交 ${tradesCount} 笔` : null,
+      isNum(settlePx) ? `交割价 ${usd(settlePx)} USD` : null,
+      `结清时间 ${clock(le.updated_at_ms)}`,
+    ].filter(Boolean).join("；");
+    return h("div", { class: `ld-result settle${isNum(realized) ? (realized >= 0 ? " ok" : " bad") : ""}` },
+      h("b", { text: "已实现盈亏" }),
+      h("span", { class: "num", text: isNum(realized) ? `${signedBtc(realized, 6)}${usdPart}` : "未知" }),
+      h("span", { class: "ld-cap", text: [
+        `退出方式：${exitLabel}`,
+        isNum(fees) ? `实付手续费 ${btcText(fees, 6)}` : null,
+        isNum(settlePnl) ? `交割现金流 ${signedBtc(settlePnl, 6)}` : null,
+      ].filter(Boolean).join(" · ") }),
+      h("small", { text: detailParts }));
+  }
+
+  const val = le.valuation || {};
+  const uMark = numOrNull(le.unrealized_mark_pnl_btc);
+  const uExec = numOrNull(le.unrealized_executable_pnl_btc);
+  const isStale = val.stale === true;
+  const missing = Array.isArray(val.missing_reasons) ? val.missing_reasons.filter(Boolean) : [];
+  const asofMs = val.valuation_asof_ms ?? le.updated_at_ms;
+  const basisTxt = val.preferred_basis === "EXECUTABLE" ? "优先可执行盘口" : "标记价为主（盘口并列）";
+  const matchedNet = numOrNull(le.matched_net_credit_btc);
+  const fees = numOrNull(le.actual_fees_btc);
+  const realizedClosed = numOrNull(le.realized_closed_pnl_btc);
+  const tpLimit = numOrNull(le.tp?.active_limit_price_btc);
+  const stText = episodeState({ live_execution: le }).text;
+  const primary = val.preferred_basis === "EXECUTABLE" ? (uExec ?? uMark) : (uMark ?? uExec);
+  const missingWarn = isStale
+    ? `实时估值滞后：状态或报价已过期${missing.length ? `（${missing.join("、")}）` : ""}`
+    : (!isNum(uMark) && !isNum(uExec))
+      ? `实时估值缺失${missing.length ? `（${missing.join("、")}）` : ""}`
+      : null;
+
+  return h("div", { class: `ld-result${!isStale && isNum(primary) ? (primary >= 0 ? " ok" : " bad") : ""}` },
+    h("b", { text: "实盘浮动盈亏" }),
+    missingWarn ? h("span", { class: "warn-text", text: missingWarn }) : null,
+    h("span", { class: "num", text: `浮动盈亏（标记价）：${isNum(uMark) ? signedBtc(uMark, 6) : "缺失"} · 浮动盈亏（可执行盘口，含预估平仓费）：${isNum(uExec) ? signedBtc(uExec, 6) : "缺失"}` }),
+    h("span", { class: "ld-cap", text: `口径：${basisTxt} · 截至 ${clock(asofMs)}` }),
+    h("small", { text: [
+      `当前持仓：短腿 ${le.short_pos_btc ?? "0"} / 保护腿 ${le.prot_pos_btc ?? "0"} BTC`,
+      `${stText}${isNum(tpLimit) ? `（止盈限价 ${tpLimit}）` : ""}`,
+      isNum(matchedNet) ? `配对净信用 ${btcText(matchedNet, 6)}` : null,
+      isNum(fees) ? `实付手续费 ${btcText(fees, 6)}` : null,
+      isNum(realizedClosed) && realizedClosed !== 0 ? `已实现部分 ${signedBtc(realizedClosed, 6)}` : null,
+    ].filter(Boolean).join("；") }));
 }
 
 function shadowGapText(code) {
@@ -1082,7 +1290,7 @@ export function contextRow(r, extra = {}) {
 }
 
 /** Static payout at expiry for the locked book: x = settlement price, y = net BTC. */
-function payoffChart({ side, ks, kl, net, be, t0Spot, t1Spot, settle }) {
+function payoffChart({ side, ks, kl, qty = 1, net, be, t0Spot, t1Spot, settle }) {
   const wrap = h("div", { class: "payoff" });
   if (![ks, kl, net].every(isNum)) { wrap.append(h("p", { class: "muted small", text: "锁定时信用缺失，无法画出到期赔付。" })); return wrap; }
   const W = 560, H = 150, PL = 56, PR = 12, PT = 30, PB = 22;
@@ -1090,7 +1298,7 @@ function payoffChart({ side, ks, kl, net, be, t0Spot, t1Spot, settle }) {
   const pts = [ks, kl, t0Spot, t1Spot, be, settle].filter(isNum);
   let lo = Math.min(...pts) - 0.6 * w, hi = Math.max(...pts) + 0.6 * w;
   const N = 80, data = [];
-  for (let i = 0; i <= N; i++) { const S = lo + (hi - lo) * i / N; data.push([S, net - payoutBtc(side, ks, kl, S)]); }
+  for (let i = 0; i <= N; i++) { const S = lo + (hi - lo) * i / N; data.push([S, net - payoutBtc(side, ks, kl, S) * qty]); }
   const ys = data.map((d) => d[1]);
   const yMax = Math.max(net, 0) * 1.15, yMin = Math.min(...ys) * 1.1;
   const X = (p) => PL + (p - lo) / (hi - lo) * (W - PL - PR);
@@ -1225,7 +1433,10 @@ export function processView(series, c, { be }) {
   const [ry0, ry1] = lanes.result;
   const res = pts.filter((p) => isNum(p.float_pnl_btc));
   const cap = res.map((p) => p.max_profit_btc).find(isNum);
-  svg.append(s("text", { x: PL, y: ry0 - 4, class: "lane", text: "锁定以来浮动盈亏（Deribit 标记价口径，BTC；虚线为最大盈利）" }));
+  const lane2Title = series.real_pnl_aligned
+    ? "实盘入场以来浮动盈亏（实盘成本 + 标记价口径，BTC；虚线为实盘最大盈利）"
+    : "锁定以来浮动盈亏（Deribit 标记价口径，BTC；虚线为最大盈利）";
+  svg.append(s("text", { x: PL, y: ry0 - 4, class: "lane", text: lane2Title }));
   if (res.length) {
     const rv = res.map((p) => p.float_pnl_btc);
     const rmax = Math.max(0, ...rv, isNum(cap) ? cap : 0), rmin = Math.min(0, ...rv);

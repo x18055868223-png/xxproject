@@ -1115,3 +1115,246 @@ def test_u6_cli_revalidate_entry_smoke(tmp_path: Path, monkeypatch: pytest.Monke
             clock_box=clk,
         )
     assert rc == 0 and isinstance(out, dict) and out["ok"] is True and out["state"] == "ENTRY_REVALIDATED"
+
+
+def _ensure_settled_ledger_for_test(
+    st_path: Path, st: store.ExecutionStore, ep_id: str, *, mode: str = "LIVE"
+) -> Path:
+    """Assert coordinator natively emitted settled_ledger.json containing the settled episode."""
+    ledger_path = st_path.parent / "settled_ledger.json"
+    assert ledger_path.is_file(), f"missing coordinator settled_ledger.json at {ledger_path}"
+    doc = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert doc.get("schema") == "astra_exec_settled_ledger@1.0.0"
+    matched = [e for e in (doc.get("episodes") or []) if e.get("episode_id") == ep_id]
+    assert matched, f"episode {ep_id} missing from {ledger_path}"
+    assert str(matched[0].get("mode") or "").upper() == mode.upper()
+    return ledger_path
+
+
+def _new_live_armed_coord(
+    base_dir: Path,
+    venue: sim.SimulatedDeribitVenue,
+    dossier_root: Path,
+    *,
+    qty_btc: str = "0.2",
+    slice_btc: str = "0.2",
+) -> tuple[store.ExecutionStore, exec_p2.SimExchangeAdapter, coord_mod.ExecutionCoordinator]:
+    base_dir.mkdir(parents=True, exist_ok=True)
+    venue.subaccount_id = "sub-live-1"
+    st = store.ExecutionStore(base_dir / "exec.sqlite3")
+    adp = exec_p2.SimExchangeAdapter(venue)
+    if not hasattr(adp, "get_cancel_on_disconnect"):
+        adp.get_cancel_on_disconnect = lambda: {"scope": "account", "enabled": False}  # type: ignore[attr-defined]
+    coord = coord_mod.ExecutionCoordinator(
+        mode="LIVE",
+        env_tag="live",
+        subaccount_id="sub-live-1",
+        store=st,
+        adapter=adp,
+        status_path=base_dir / "public_status.json",
+        dossier_root=dossier_root,
+        config=contracts.ExecConfig(initial_qty_btc=D(qty_btc), max_entry_slice_btc=D(slice_btc)),
+    )
+    coord.startup_init(now_ms=venue.server_time_ms)
+    coord.handle_capital_policy(
+        {"entry_armed": True, "budget_cap_btc": "0.50", "max_qty_btc": qty_btc, "operator": "u7_live"},
+        now_ms=venue.server_time_ms,
+        run_tick_after=False,
+    )
+    return st, adp, coord
+
+
+def test_u7_live_cutover_revoke_unwind_and_once_only_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LLM_API_KEY", "k-u7-rev")
+    monkeypatch.setenv("ASTRA_PLAYER_USAGE_LEDGER", str(tmp_path / "u7_sh.json"))
+    monkeypatch.setenv("ASTRA_PLAYER_EXECUTION_MODE", "LIVE")
+    live_ledger = tmp_path / "u7_lv.json"
+
+    slot_0, _exp_ms, spot, _rows, _cd = p5_e2e._nov26_27nov26_chain()
+    accept_put = p5_e2e._strict_p5_reply_text("## Accept / Put", short_strike=60_000, long_strike=58_000, require_outside_at_t0=True)
+    wb, d_obj, arch, dos, hand_dir, ep_dir, cond, clk, sync_fn, hand_id = _make_real_p5_accept(
+        tmp_path / "p5", monkeypatch, slot_0=slot_0, accept_put=accept_put, tag="u7rev"
+    )
+    short_inst, long_inst = str(cond["short_instrument"]), str(cond["long_instrument"])
+    venue = _new_venue_from_p5_contract(cond, now_ms=clk[0] + 2_000, spot_usd=spot)
+    st, _adp, coord = _new_live_armed_coord(tmp_path / "ex", venue, dos, qty_btc="0.2", slice_btc="0.2")
+    st_path = tmp_path / "ex" / "public_status.json"
+    try:
+        exec_p2._drive(coord, venue, short_inst, long_inst, n=4, dt_ms=50)
+        ep = st.get_latest_episode()
+        assert ep is not None and ep.phase == contracts.LifecyclePhase.TP_MANAGED
+        assert _venue_pos_map(venue) == {short_inst: D("-0.2"), long_inst: D("0.2")}
+
+        # Emit LIVE AI_REVOKE: ZERO SIMULATED_ORDER, SHADOW_ACTION, SHADOW_EXITED, shadow_exit.json, terminal.json, revoke_quote.json
+        clk[0] = venue.server_time_ms + 5_000
+        venue.advance_time(5_000)
+        exec_p2._refresh_books(venue, short_inst, long_inst)
+        rows_rev = _emit_real_p5_sync_open_review(
+            wb, d_obj, ep_dir, arch, clk, sync_fn,
+            reply_text=REVOKE_REPLY_TEXT,
+            exec_status_path=st_path,
+            live_budget_path=live_ledger,
+        )
+        rev_row = next(r for r in rows_rev if isinstance(r.get("hold_review"), dict))
+        hr = rev_row["hold_review"]
+        assert hr["verdict"] == "REVOKE"
+        assert hr["live_revoke_emitted"] is True
+        assert hr["shadow_exit_suppressed"] is True
+        assert hr["shadow_action"] in {"REVOKE_ALIGNED", "REVOKE_DISCRETIONARY"}
+        assert not (hand_dir / "tracking" / "shadow_exit.json").exists()
+        assert not (hand_dir / "tracking" / "terminal.json").exists()
+        assert not list((ep_dir / "reviews").glob("rev_*/revoke_quote.json"))
+        ev_kinds = {dossier.read(p)["kind"] for p in (ep_dir / "events").glob("*.json")}
+        assert "AI_REVOKE" in ev_kinds
+        assert ev_kinds.isdisjoint({"SIMULATED_ORDER", "SHADOW_ACTION", "SHADOW_EXITED"})
+
+        # Repeated sync_open while unwinding stays in LIVE_REVOKED_EXITING with zero shadow artifacts
+        with serving(wb) as wb_url:
+            rows_mid = tracking.sync_open(
+                d_obj, post(wb_url, wb), check_due=False, archive_root=arch,
+                run_review=True, exec_status_path=st_path, live_budget_path=live_ledger,
+            )
+        assert any(r.get("state") == "LIVE_REVOKED_EXITING" for r in rows_mid)
+        assert not (hand_dir / "tracking" / "shadow_exit.json").exists()
+        assert not (hand_dir / "tracking" / "terminal.json").exists()
+
+        # Coordinator sees AI_REVOKE and unwinds TP -> RX -> LX -> CASHFLOW_SETTLED
+        exec_p2._drive(coord, venue, short_inst, long_inst, n=10, dt_ms=1_500)
+        ep_end = st.get_episode(ep.episode_id)
+        assert ep_end is not None and ep_end.phase == contracts.LifecyclePhase.CASHFLOW_SETTLED
+        assert ep_end.exit_latched is True and _venue_pos_map(venue) == {}
+
+        _ensure_settled_ledger_for_test(st_path, st, ep.episode_id, mode="LIVE")
+        clk[0] = venue.server_time_ms + 2_000
+        stop_calls: list[dict[str, Any]] = []
+        with serving(wb) as wb_url:
+            base_svc = post(wb_url, wb)
+
+            def _spy_svc(action: str, body: dict[str, Any]) -> Any:
+                if action == "stop":
+                    stop_calls.append(dict(body))
+                return base_svc(action, body)
+
+            rows_arch1 = tracking.sync_open(
+                d_obj, _spy_svc, check_due=False, archive_root=arch,
+                run_review=False, exec_status_path=st_path, live_budget_path=live_ledger,
+            )
+            live_file = hand_dir / "tracking" / "live_settlement.json"
+            assert any(r.get("state") == "LIVE_EXECUTION_ARCHIVED" for r in rows_arch1)
+            assert live_file.is_file()
+            live_rec = dossier.read(live_file)
+            assert live_rec["schema"] == "live_execution_archive@1"
+            assert live_rec["exec_episode_id"] == ep.episode_id
+            assert len(stop_calls) == 1
+
+            mgmt_sum = tracking.episode_management_summary(dos, hand_dir.parent.parent.name, hand_id)
+            assert mgmt_sum is not None and mgmt_sum["live_execution_archive"]["exec_episode_id"] == ep.episode_id
+            arch_ev = dossier.read(ep_dir / "events" / f"live_archive_{ep.episode_id}.json")
+            assert arch_ev["kind"] == "LIVE_EXECUTION_ARCHIVED"
+            assert "实盘执行归档" in tracking._event_projection(arch_ev)["summary"]
+
+            # Second sync_open is strictly once-only (no duplicate archive writes, no extra stop)
+            raw_before = live_file.read_bytes()
+            rows_arch2 = tracking.sync_open(
+                d_obj, _spy_svc, check_due=False, archive_root=arch,
+                run_review=False, exec_status_path=st_path, live_budget_path=live_ledger,
+            )
+            assert not any(r.get("state") == "LIVE_EXECUTION_ARCHIVED" for r in rows_arch2)
+            assert live_file.read_bytes() == raw_before
+            assert len(stop_calls) == 1
+            assert len(list((ep_dir / "events").glob("live_archive_*.json"))) == 1
+    finally:
+        st.close()
+
+
+def test_u7_live_tp_fill_expiry_and_skip_historical_hands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LLM_API_KEY", "k-u7-tp")
+    monkeypatch.setenv("ASTRA_PLAYER_USAGE_LEDGER", str(tmp_path / "u7_tp_sh.json"))
+    monkeypatch.setenv("ASTRA_PLAYER_EXECUTION_MODE", "LIVE")
+
+    slot_0, _exp_ms, spot, _rows, _cd = p5_e2e._nov26_27nov26_chain()
+    accept_put = p5_e2e._strict_p5_reply_text("## Accept / Put", short_strike=60_000, long_strike=58_000, require_outside_at_t0=True)
+
+    # Case A: TP fill -> EARLY_FLAT_SETTLED -> once-only archive + historical/unfilled hand skipped
+    wb_a, d_a, arch_a, dos_a, hand_a, ep_a, cond_a, clk_a, _sync_a, _hid_a = _make_real_p5_accept(
+        tmp_path / "case_tp", monkeypatch, slot_0=slot_0, accept_put=accept_put, tag="u7tp"
+    )
+    short_a, long_a = str(cond_a["short_instrument"]), str(cond_a["long_instrument"])
+    venue_a = _new_venue_from_p5_contract(cond_a, now_ms=clk_a[0] + 2_000, spot_usd=spot)
+    st_a, _adp_a, coord_a = _new_live_armed_coord(tmp_path / "ex_tp", venue_a, dos_a, qty_btc="0.2", slice_btc="0.2")
+    st_path_a = tmp_path / "ex_tp" / "public_status.json"
+    try:
+        exec_p2._drive(coord_a, venue_a, short_a, long_a, n=4, dt_ms=50)
+        ep_row_a = st_a.get_latest_episode()
+        assert ep_row_a is not None and ep_row_a.phase == contracts.LifecyclePhase.TP_MANAGED
+        tp_cmd = next(c for c in st_a.get_commands(ep_row_a.episode_id) if c.purpose == "TP" and c.status == contracts.CommandStatus.OPEN)
+        venue_a.fill_resting_order(tp_cmd.label, D("0.2"), price=tp_cmd.limit_price, liquidity="M")
+        exec_p2._drive(coord_a, venue_a, short_a, long_a, n=6, dt_ms=500)
+        ep_done_a = st_a.get_episode(ep_row_a.episode_id)
+        assert ep_done_a is not None and ep_done_a.terminal_outcome == "EARLY_FLAT_SETTLED"
+
+        _ensure_settled_ledger_for_test(st_path_a, st_a, ep_row_a.episode_id, mode="LIVE")
+        clk_a[0] = venue_a.server_time_ms + 1_000
+        with serving(wb_a) as wb_url_a:
+            rows_a = tracking.sync_open(d_a, post(wb_url_a, wb_a), check_due=False, archive_root=arch_a, exec_status_path=st_path_a)
+        assert len([r for r in rows_a if r.get("state") == "LIVE_EXECUTION_ARCHIVED"]) == 1
+        ls_a = dossier.read(hand_a / "tracking" / "live_settlement.json")
+        assert ls_a["terminal_outcome"] == "EARLY_FLAT_SETTLED"
+        assert ls_a["realized_pnl_btc"] == st_a.rebuild_episode_ledger(ep_row_a.episode_id)["accounting"]["episode_total_realized_pnl_btc"]
+    finally:
+        st_a.close()
+
+    # Case B: Natural expiry settlement -> EXPIRY_SETTLED -> once-only archive
+    wb_b, d_b, arch_b, dos_b, hand_b, ep_b, cond_b, clk_b, _sync_b, _hid_b = _make_real_p5_accept(
+        tmp_path / "case_exp", monkeypatch, slot_0=slot_0, accept_put=accept_put, tag="u7exp"
+    )
+    short_b, long_b = str(cond_b["short_instrument"]), str(cond_b["long_instrument"])
+    venue_b = _new_venue_from_p5_contract(cond_b, now_ms=clk_b[0] + 2_000, spot_usd=spot)
+    st_b, _adp_b, coord_b = _new_live_armed_coord(tmp_path / "ex_exp", venue_b, dos_b, qty_btc="0.2", slice_btc="0.2")
+    st_path_b = tmp_path / "ex_exp" / "public_status.json"
+    try:
+        exec_p2._drive(coord_b, venue_b, short_b, long_b, n=4, dt_ms=50)
+        ep_row_b = st_b.get_latest_episode()
+        assert ep_row_b is not None and ep_row_b.phase == contracts.LifecyclePhase.TP_MANAGED
+        venue_b.set_server_time(int(cond_b["expiry_ms"]) + 5_000)
+        venue_b.expire_at_settlement(D(str(spot)))
+        exec_p2._drive(coord_b, venue_b, short_b, long_b, n=6, dt_ms=1_000)
+        ep_done_b = st_b.get_episode(ep_row_b.episode_id)
+        assert ep_done_b is not None and ep_done_b.terminal_outcome == "EXPIRY_SETTLED"
+
+        _ensure_settled_ledger_for_test(st_path_b, st_b, ep_row_b.episode_id, mode="LIVE")
+        clk_b[0] = venue_b.server_time_ms + 1_000
+        with serving(wb_b) as wb_url_b:
+            rows_b1 = tracking.sync_open(d_b, post(wb_url_b, wb_b), check_due=False, archive_root=arch_b, exec_status_path=st_path_b)
+            rows_b2 = tracking.sync_open(d_b, post(wb_url_b, wb_b), check_due=False, archive_root=arch_b, exec_status_path=st_path_b)
+        assert len([r for r in rows_b1 if r.get("state") == "LIVE_EXECUTION_ARCHIVED"]) == 1
+        assert rows_b2 == []
+        ls_b = dossier.read(hand_b / "tracking" / "live_settlement.json")
+        assert ls_b["terminal_outcome"] == "EXPIRY_SETTLED"
+        assert not (hand_b / "tracking" / "terminal.json").exists()
+    finally:
+        st_b.close()
+
+    # Case C: Unfilled / historical hand past 210s fresh window with live_ctx=None is skipped cleanly in LIVE mode
+    wb_c, d_c, arch_c, dos_c, hand_c, _ep_c, _cond_c, clk_c, _sync_c, _hid_c = _make_real_p5_accept(
+        tmp_path / "case_hist", monkeypatch, slot_0=slot_0, accept_put=accept_put, tag="u7hist"
+    )
+    clk_c[0] += 300_000  # > 210s since decide/link, no live_ctx
+    export_calls = []
+    with serving(wb_c) as wb_url_c:
+        base_c = post(wb_url_c, wb_c)
+
+        def _spy_export(action: str, body: dict[str, Any]) -> Any:
+            if action == "export":
+                export_calls.append(dict(body))
+            return base_c(action, body)
+
+        rows_c = tracking.sync_open(d_c, _spy_export, check_due=True, archive_root=arch_c, run_review=True)
+    assert rows_c == []
+    assert export_calls == []
+    assert not (hand_c / "tracking" / "terminal.json").exists()
+

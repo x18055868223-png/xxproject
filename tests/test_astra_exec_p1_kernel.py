@@ -1489,3 +1489,422 @@ def test_unified_check_new_exposure_permission_single_gate():
         slice_qty_btc=D("0.1"),
     )
     assert res_es_pair.allowed is True
+
+
+def test_contract_a_true_unrealized_pnl_and_valuation_metadata(tmp_path: Path):
+    """Contract A: true net unrealized PnL across spread/partial-TP/EP-only/residual-hold/missing-quote + valuation & avg prices."""
+    short_inst = "BTC-25NOV26-62000-P"
+    long_inst = "BTC-25NOV26-60000-P"
+    expiry_ms = 1_795_507_200_000
+    t0 = expiry_ms - 86_400_000
+
+    short_spec = contracts.InstrumentSpec(
+        instrument_name=short_inst, kind="option", settlement_period="day",
+        strike_usd=D("62000"), option_type="put", expiry_ms=expiry_ms,
+        tick_size=D("0.0001"), min_trade_amount=D("0.1"),
+    )
+    long_spec = contracts.InstrumentSpec(
+        instrument_name=long_inst, kind="option", settlement_period="day",
+        strike_usd=D("60000"), option_type="put", expiry_ms=expiry_ms,
+        tick_size=D("0.0001"), min_trade_amount=D("0.1"),
+    )
+
+    def _make_facts(
+        *,
+        sb: contracts.BookQuote | None,
+        lb: contracts.BookQuote | None,
+        api_error: str | None = None,
+        asof_ms: int = t0 + 10_000,
+    ) -> contracts.ExchangeFacts:
+        return contracts.ExchangeFacts(
+            asof_ms=asof_ms,
+            server_time_ms=asof_ms,
+            spot_usd=D("64000"),
+            equity_btc=D("0.5"),
+            available_funds_btc=D("0.4"),
+            initial_margin_btc=D("0.1"),
+            maintenance_margin_btc=D("0.05"),
+            positions=(),
+            open_orders=(),
+            open_orders_complete=True,
+            history_complete=True,
+            recent_orders_by_label={},
+            recent_trades=(),
+            tx_logs=(),
+            tx_logs_complete=True,
+            short_book=sb,
+            long_book=lb,
+            short_spec=short_spec,
+            long_spec=long_spec,
+            api_error=api_error,
+        )
+
+    def _seed_store(db_name: str, trades: list[tuple[str, str, str, str, str, str]]) -> store.ExecutionStore:
+        st = store.ExecutionStore(tmp_path / db_name)
+        ep = contracts.EpisodeState(
+            episode_id=f"ep_{db_name}",
+            env="tn",
+            subaccount_id="1",
+            dossier_id="d1",
+            hand_id=f"h_{db_name}",
+            p5_episode_id=f"p5_{db_name}",
+            side="put",
+            short_instrument=short_inst,
+            long_instrument=long_inst,
+            short_strike_usd=D("62000"),
+            long_strike_usd=D("60000"),
+            expiry_ms=expiry_ms,
+            contract_hash="ch_" + db_name,
+            phase=contracts.LifecyclePhase.TP_MANAGED,
+            created_at_ms=t0,
+            target_qty_btc=D("0.2"),
+        )
+        st.create_episode(ep)
+        for idx, (tid, purp, inst, direction, qty_s, px_s) in enumerate(trades, 1):
+            fee_s = "0.00001"
+            qty_d, px_d, fee_d = D(qty_s), D(px_s), D(fee_s)
+            signed = (qty_d * px_d) if direction == "sell" else -(qty_d * px_d)
+            chg_d = signed - fee_d
+            cmd = contracts.ExecCommand(
+                cmd_id=f"cmd_{db_name}_{idx}",
+                episode_id=ep.episode_id,
+                purpose=purp,
+                label=f"lbl_{db_name}_{idx}",
+                instrument_name=inst,
+                direction=direction,
+                amount=qty_d,
+                limit_price=px_d,
+                time_in_force="IOC",
+                reduce_only=(purp in {"TP", "RX", "LX"}),
+                post_only=False,
+                reject_post_only=False,
+                valid_until_ms=t0 + 60_000,
+                created_at_ms=t0 + idx,
+                status=contracts.CommandStatus.FILLED,
+                venue_order_id=f"oid_{db_name}_{idx}",
+                filled_amount=qty_d,
+            )
+            st.create_command_intent(cmd, now_ms=t0 + idx)
+            st.conn.execute(
+                "INSERT INTO venue_events (event_uid, episode_id, event_type, instrument_name, timestamp_ms, trade_id, order_id, tx_log_id, label, raw_json, ingested_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    f"ut_{tid}", ep.episode_id, "USER_TRADE", inst, t0 + idx, tid, cmd.venue_order_id, None, cmd.label,
+                    f'{{"trade_id":"{tid}","order_id":"{cmd.venue_order_id}","label":"{cmd.label}","instrument_name":"{inst}","direction":"{direction}","amount":"{qty_s}","price":"{px_s}","fee":"{fee_s}","timestamp_ms":{t0 + idx}}}',
+                    t0 + idx,
+                ),
+            )
+            st.conn.execute(
+                "INSERT INTO venue_events (event_uid, episode_id, event_type, instrument_name, timestamp_ms, trade_id, order_id, tx_log_id, label, raw_json, ingested_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    f"tx_{tid}", ep.episode_id, "TX_LOG", inst, t0 + idx, tid, cmd.venue_order_id, idx, None,
+                    f'{{"id":{idx},"type":"trade","instrument_name":"{inst}","timestamp_ms":{t0 + idx},"amount":"{qty_s}","price":"{px_s}","cashflow":"{contracts.dec_str(signed)}","change":"{contracts.dec_str(chg_d)}","commission":"{fee_s}","trade_id":"{tid}","order_id":"{cmd.venue_order_id}"}}',
+                    t0 + idx,
+                ),
+            )
+        return st
+
+    sb_ok = contracts.BookQuote(
+        instrument_name=short_inst, bid_price=D("0.0028"), bid_amount=D("1"),
+        ask_price=D("0.0032"), ask_amount=D("1"), mark_price=D("0.0030"),
+        min_price=D("0.0001"), max_price=D("0.05"), timestamp_ms=t0 + 5_000, status=contracts.BookStatus.OK,
+    )
+    lb_ok = contracts.BookQuote(
+        instrument_name=long_inst, bid_price=D("0.0009"), bid_amount=D("1"),
+        ask_price=D("0.0011"), ask_amount=D("1"), mark_price=D("0.0010"),
+        min_price=D("0.0001"), max_price=D("0.05"), timestamp_ms=t0 + 6_000, status=contracts.BookStatus.OK,
+    )
+
+    # 1. Full spread: net_credit = (0.2*0.006 - 1e-5) - (0.2*0.002 + 1e-5) = 0.00078
+    # open_legs_mark = 0.2*0.0010 - 0.2*0.0030 = -0.00040 -> unrealized_mark_pnl = 0.00038
+    st1 = _seed_store("spread", [("t1", "EP", long_inst, "buy", "0.2", "0.0020"), ("t2", "ES", short_inst, "sell", "0.2", "0.0060")])
+    try:
+        l1 = st1.rebuild_episode_ledger("ep_spread", facts=_make_facts(sb=sb_ok, lb=lb_ok), shadow_counterfactual={"unrealized_mark_pnl_btc": "9.99"})
+        a1, e1 = l1["accounting"], l1["entry"]
+        assert a1["open_legs_mark_value_btc"] == "-0.0004"
+        assert a1["total_mtm_mark_pnl_btc"] == "0.00038"
+        assert a1["unrealized_mark_pnl_btc"] == "0.00038"
+        assert D(a1["unrealized_executable_pnl_btc"]) == D(a1["total_mtm_executable_pnl_btc"]) - D(a1["episode_total_realized_pnl_btc"])
+        assert e1["avg_ep_price_btc"] == "0.002"
+        assert e1["avg_es_price_btc"] == "0.006"
+        assert e1["avg_tp_price_btc"] is None
+        assert e1["open_short_qty_btc"] == "0.2" and e1["open_prot_qty_btc"] == "0.2"
+        v1 = a1["valuation"]
+        assert v1["preferred_basis"] == "mark_price"
+        assert v1["mark_available"] is True and v1["executable_available"] is True
+        assert v1["valuation_asof_ms"] == t0 + 5_000
+        assert v1["short_mark_btc"] == "0.003" and v1["long_bid_btc"] == "0.0009"
+        assert v1["spot_usd"] == "64000" and v1["stale"] is False and v1["missing_reasons"] == []
+
+        # Missing facts / api_error / missing mark & ask -> None + missing_reasons, never "0" or shadow fallback!
+        l_none = st1.rebuild_episode_ledger("ep_spread", facts=None, shadow_counterfactual={"unrealized_mark_pnl_btc": "0.123"})
+        assert l_none["accounting"]["unrealized_mark_pnl_btc"] is None
+        assert l_none["accounting"]["unrealized_executable_pnl_btc"] is None
+        assert l_none["accounting"]["valuation"]["stale"] is True
+        assert l_none["accounting"]["valuation"]["missing_reasons"] == ["facts_unavailable"]
+
+        l_err = st1.rebuild_episode_ledger("ep_spread", facts=_make_facts(sb=sb_ok, lb=lb_ok, api_error="timeout"))
+        assert l_err["accounting"]["unrealized_mark_pnl_btc"] is None
+        assert l_err["accounting"]["valuation"]["stale"] is True
+        assert l_err["accounting"]["valuation"]["missing_reasons"] == ["facts_api_error"]
+
+        sb_gap = replace(sb_ok, mark_price=None, ask_price=None, status=contracts.BookStatus.DATA_GAP)
+        l_gap = st1.rebuild_episode_ledger("ep_spread", facts=_make_facts(sb=sb_gap, lb=lb_ok))
+        assert l_gap["accounting"]["unrealized_mark_pnl_btc"] is None
+        assert l_gap["accounting"]["unrealized_executable_pnl_btc"] is None
+        assert l_gap["accounting"]["valuation"]["preferred_basis"] is None
+        assert set(l_gap["accounting"]["valuation"]["missing_reasons"]) == {"short_mark_missing", "short_ask_missing"}
+    finally:
+        st1.close()
+
+    # 2. Partial TP (0.1 of 0.2 closed @ 0.0015)
+    st2 = _seed_store(
+        "partial_tp",
+        [
+            ("t1", "EP", long_inst, "buy", "0.2", "0.0020"),
+            ("t2", "ES", short_inst, "sell", "0.2", "0.0060"),
+            ("t3", "TP", short_inst, "buy", "0.1", "0.0015"),
+        ],
+    )
+    try:
+        l2 = st2.rebuild_episode_ledger("ep_partial_tp", facts=_make_facts(sb=sb_ok, lb=lb_ok))
+        a2, e2 = l2["accounting"], l2["entry"]
+        assert e2["avg_tp_price_btc"] == "0.0015"
+        assert e2["open_short_qty_btc"] == "0.1" and e2["open_prot_qty_btc"] == "0.2"
+        assert D(a2["unrealized_mark_pnl_btc"]) == D(a2["total_mtm_mark_pnl_btc"]) - D(a2["episode_total_realized_pnl_btc"])
+        assert D(a2["unrealized_mark_pnl_btc"]) == D(a2["open_entry_credit_btc"]) + D(a2["open_legs_mark_value_btc"])
+    finally:
+        st2.close()
+
+    # 3. EP-only fill (no short leg, sb=None still succeeds for long-only mark/exec)
+    st3 = _seed_store("ep_only", [("t1", "EP", long_inst, "buy", "0.1", "0.0020")])
+    try:
+        l3 = st3.rebuild_episode_ledger("ep_ep_only", facts=_make_facts(sb=None, lb=lb_ok))
+        a3 = l3["accounting"]
+        assert l3["entry"]["open_short_qty_btc"] == "0" and l3["entry"]["open_prot_qty_btc"] == "0.1"
+        assert a3["open_legs_mark_value_btc"] == "0.0001"
+        assert a3["unrealized_mark_pnl_btc"] == "-0.00011"  # 0.1*0.0010 - (0.1*0.0020 + 0.00001)
+    finally:
+        st3.close()
+
+    # 4. Residual long hold (matched 0.1 closed via TP, unmatched 0.1 + matched 0.1 long held open = 0.2)
+    st4 = _seed_store(
+        "res_hold",
+        [
+            ("t1", "EP", long_inst, "buy", "0.2", "0.0020"),
+            ("t2", "ES", short_inst, "sell", "0.1", "0.0060"),
+            ("t3", "TP", short_inst, "buy", "0.1", "0.0015"),
+        ],
+    )
+    try:
+        l4 = st4.rebuild_episode_ledger("ep_res_hold", facts=_make_facts(sb=None, lb=lb_ok))
+        a4 = l4["accounting"]
+        assert l4["entry"]["open_short_qty_btc"] == "0" and l4["entry"]["open_prot_qty_btc"] == "0.2"
+        assert a4["unrealized_mark_pnl_btc"] == a4["open_legs_mark_value_btc"] == "0.0002"
+    finally:
+        st4.close()
+
+
+def test_decision_dedup_and_shadow_terminal_fence_kernel(tmp_path: Path):
+    """Strict decision idempotency (active & settled) + legacy DB migration + shadow_terminal_excluded fence."""
+    db_path = tmp_path / "dedup.sqlite3"
+    # Pre-create legacy DB without decision_id / decision_sha256 columns to test idempotent migration
+    st = store.ExecutionStore(db_path)
+    st.close()
+    conn = sqlite3.connect(str(db_path))
+    # Verify columns exist and test has_consumed_decision across all 5 identifiers
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(episodes)").fetchall()}
+    assert {"decision_id", "decision_sha256"} <= cols
+    conn.close()
+
+    st = store.ExecutionStore(db_path)
+    try:
+        ep1 = contracts.EpisodeState(
+            episode_id="ep_1",
+            env="tn",
+            subaccount_id="1",
+            dossier_id="d1",
+            hand_id="hand_1",
+            p5_episode_id="p5_ep_1",
+            side="put",
+            short_instrument="BTC-25NOV26-62000-P",
+            long_instrument="BTC-25NOV26-60000-P",
+            short_strike_usd=D("62000"),
+            long_strike_usd=D("60000"),
+            expiry_ms=1_795_507_200_000,
+            contract_hash="ch_1",
+            phase=contracts.LifecyclePhase.ENTRY,
+            created_at_ms=1000,
+            decision_id="dec_1",
+            decision_sha256="dsha_1",
+            cashflow_settled=True,
+        )
+        st.create_episode(ep1)
+        assert st.has_consumed_decision(hand_id="hand_1") is True
+        assert st.has_consumed_decision(hand_id="other", p5_episode_id="p5_ep_1") is True
+        assert st.has_consumed_decision(hand_id="other", contract_hash="ch_1") is True
+        assert st.has_consumed_decision(hand_id="other", decision_id="dec_1") is True
+        assert st.has_consumed_decision(hand_id="other", decision_sha256="dsha_1") is True
+        assert st.has_consumed_decision(hand_id="other", decision_id="dec_2") is False
+
+        base_kw = {
+            "hand_id": "hand_x",
+            "p5_episode_id": "p5_x",
+            "contract_hash": "ch_x",
+            "decision_id": "dec_x",
+            "decision_sha256": "dsha_x",
+        }
+        for bad_kw in (
+            {"hand_id": "hand_1"},
+            {"hand_id": "hand_2", "p5_episode_id": "p5_ep_1"},
+            {"hand_id": "hand_2", "contract_hash": "ch_1"},
+            {"hand_id": "hand_2", "decision_id": "dec_1"},
+            {"hand_id": "hand_2", "decision_sha256": "dsha_1"},
+        ):
+            ep_dup = replace(ep1, episode_id="ep_dup", **{**base_kw, **bad_kw})
+            with pytest.raises(store.EpisodeCreationError, match="DUPLICATE_DECISION_EPISODE"):
+                st.create_episode(ep_dup)
+    finally:
+        st.close()
+
+    # Shadow terminal hand exclusion on ADMIT and EP
+    now_ms = 1_795_420_800_000
+    cfg = contracts.ExecConfig()
+    auth = contracts.CapitalAuthorization(entry_armed=True, budget_cap_btc=D("0.1"), max_qty_btc=D("0.1"))
+    p5_shadow = contracts.P5DecisionContract(
+        dossier_id="d1",
+        hand_id="h1",
+        episode_id="e1",
+        decision_id="dec1",
+        decision="Accept",
+        side="put",
+        short_instrument="BTC-25NOV26-62000-P",
+        long_instrument="BTC-25NOV26-60000-P",
+        short_strike_usd=D("62000"),
+        long_strike_usd=D("60000"),
+        expiry_ms=now_ms + 86_400_000,
+        decided_at_ms=now_ms - 1_000,
+        link_recorded_at_ms=now_ms - 500,
+        link_state="SHADOW_LOCK_CREATED",
+        decision_sha256="d" * 64,
+        condition_sha256="c" * 64,
+        input_sha256="i" * 64,
+        raw_sha256="r" * 64,
+        shadow_terminal_excluded=True,
+    )
+    res_admit = policy.check_new_exposure_permission(
+        purpose="ADMIT", p5_contract=p5_shadow, episode=None, capital_auth=auth,
+        effective_budget_btc=D("0.1"), writes_permitted=True, now_ms=now_ms, venue_now_ms=now_ms, config=cfg,
+    )
+    assert res_admit.allowed is False and res_admit.reason == "SHADOW_TERMINAL_HAND_EXCLUDED"
+
+
+def test_tp_partial_fill_rx_reverse_lag_clamp():
+    """When TP partially filled and trades are synced, lagging venue short position is clamped to exp_short_from_fills for RX."""
+    short_inst = "BTC-25NOV26-62000-P"
+    long_inst = "BTC-25NOV26-60000-P"
+    expiry_ms = 1_795_507_200_000
+    now_ms = expiry_ms - 10_000_000
+    cfg = contracts.ExecConfig()
+    auth = contracts.CapitalAuthorization(entry_armed=True, budget_cap_btc=D("0.2"), max_qty_btc=D("0.2"))
+    ep = contracts.EpisodeState(
+        episode_id="ep_clamp",
+        env="tn",
+        subaccount_id="1",
+        dossier_id="d1",
+        hand_id="h1",
+        p5_episode_id="p5_1",
+        side="put",
+        short_instrument=short_inst,
+        long_instrument=long_inst,
+        short_strike_usd=D("62000"),
+        long_strike_usd=D("60000"),
+        expiry_ms=expiry_ms,
+        contract_hash="ch_clamp",
+        phase=contracts.LifecyclePhase.EXIT_LATCHED,
+        created_at_ms=now_ms - 60_000,
+        target_qty_btc=D("0.2"),
+        entry_closed=True,
+        entry_closed_at_ms=now_ms - 50_000,
+        exit_latched=True,
+        exit_latch_reason="AI_REVOKE",
+        exit_started_at_ms=now_ms - 5_000,
+        matched_qty_btc=D("0.2"),
+        matched_net_credit_btc=D("0.0008"),
+    )
+    cmds = [
+        contracts.ExecCommand(
+            cmd_id="c_ep", episode_id=ep.episode_id, purpose="EP", label="l_ep", instrument_name=long_inst,
+            direction="buy", amount=D("0.2"), limit_price=D("0.002"), time_in_force="IOC",
+            reduce_only=False, post_only=False, reject_post_only=False, valid_until_ms=now_ms,
+            created_at_ms=now_ms - 55_000, status=contracts.CommandStatus.FILLED, venue_order_id="o_ep", filled_amount=D("0.2"),
+        ),
+        contracts.ExecCommand(
+            cmd_id="c_es", episode_id=ep.episode_id, purpose="ES", label="l_es", instrument_name=short_inst,
+            direction="sell", amount=D("0.2"), limit_price=D("0.006"), time_in_force="IOC",
+            reduce_only=False, post_only=False, reject_post_only=False, valid_until_ms=now_ms,
+            created_at_ms=now_ms - 54_000, status=contracts.CommandStatus.FILLED, venue_order_id="o_es", filled_amount=D("0.2"),
+        ),
+        contracts.ExecCommand(
+            cmd_id="c_tp", episode_id=ep.episode_id, purpose="TP", label="l_tp", instrument_name=short_inst,
+            direction="buy", amount=D("0.2"), limit_price=D("0.0015"), time_in_force="GTC",
+            reduce_only=True, post_only=True, reject_post_only=True, valid_until_ms=now_ms,
+            created_at_ms=now_ms - 50_000, status=contracts.CommandStatus.CANCELLED, venue_order_id="o_tp", filled_amount=D("0.1"),
+        ),
+    ]
+    events = [
+        {"event_uid": "u1", "episode_id": ep.episode_id, "event_type": "USER_TRADE", "instrument_name": long_inst, "timestamp_ms": now_ms - 55_000, "trade_id": "t1", "order_id": "o_ep", "tx_log_id": None, "label": "l_ep", "raw": {"trade_id": "t1", "order_id": "o_ep", "label": "l_ep", "instrument_name": long_inst, "direction": "buy", "amount": "0.2", "price": "0.002", "fee": "0.00001", "timestamp_ms": now_ms - 55_000}},
+        {"event_uid": "u2", "episode_id": ep.episode_id, "event_type": "USER_TRADE", "instrument_name": short_inst, "timestamp_ms": now_ms - 54_000, "trade_id": "t2", "order_id": "o_es", "tx_log_id": None, "label": "l_es", "raw": {"trade_id": "t2", "order_id": "o_es", "label": "l_es", "instrument_name": short_inst, "direction": "sell", "amount": "0.2", "price": "0.006", "fee": "0.00001", "timestamp_ms": now_ms - 54_000}},
+        {"event_uid": "u3", "episode_id": ep.episode_id, "event_type": "USER_TRADE", "instrument_name": short_inst, "timestamp_ms": now_ms - 10_000, "trade_id": "t3", "order_id": "o_tp", "tx_log_id": None, "label": "l_tp", "raw": {"trade_id": "t3", "order_id": "o_tp", "label": "l_tp", "instrument_name": short_inst, "direction": "buy", "amount": "0.1", "price": "0.0015", "fee": "0.00001", "timestamp_ms": now_ms - 10_000}},
+    ]
+    short_spec = contracts.InstrumentSpec(
+        instrument_name=short_inst, kind="option", settlement_period="day",
+        strike_usd=D("62000"), option_type="put", expiry_ms=expiry_ms,
+        tick_size=D("0.0001"), min_trade_amount=D("0.1"),
+    )
+    long_spec = contracts.InstrumentSpec(
+        instrument_name=long_inst, kind="option", settlement_period="day",
+        strike_usd=D("60000"), option_type="put", expiry_ms=expiry_ms,
+        tick_size=D("0.0001"), min_trade_amount=D("0.1"),
+    )
+    sb = contracts.BookQuote(
+        instrument_name=short_inst, bid_price=D("0.0030"), bid_amount=D("1"),
+        ask_price=D("0.0035"), ask_amount=D("1"), mark_price=D("0.0033"),
+        min_price=D("0.0001"), max_price=D("0.05"), timestamp_ms=now_ms - 100, status=contracts.BookStatus.OK,
+    )
+    lb = contracts.BookQuote(
+        instrument_name=long_inst, bid_price=D("0.0010"), bid_amount=D("1"),
+        ask_price=D("0.0012"), ask_amount=D("1"), mark_price=D("0.0011"),
+        min_price=D("0.0001"), max_price=D("0.05"), timestamp_ms=now_ms - 100, status=contracts.BookStatus.OK,
+    )
+    # Venue positions lag: still reports -0.2 short even though TP filled 0.1
+    facts = contracts.ExchangeFacts(
+        asof_ms=now_ms,
+        server_time_ms=now_ms,
+        spot_usd=D("64000"),
+        equity_btc=D("0.5"),
+        available_funds_btc=D("0.4"),
+        initial_margin_btc=D("0.1"),
+        maintenance_margin_btc=D("0.05"),
+        positions=(
+            contracts.ExchangePosition(instrument_name=short_inst, kind="option", size=D("-0.2")),
+            contracts.ExchangePosition(instrument_name=long_inst, kind="option", size=D("0.2")),
+        ),
+        open_orders=(),
+        open_orders_complete=True,
+        history_complete=True,
+        recent_orders_by_label={},
+        recent_trades=(),
+        tx_logs=(),
+        tx_logs_complete=True,
+        short_book=sb,
+        long_book=lb,
+        short_spec=short_spec,
+        long_spec=long_spec,
+    )
+    res = policy.evaluate_step(
+        ep, auth, cmds, events, facts, now_ms, cfg, effective_budget_btc=D("0.2"), writes_disabled=False, require_p5_facts=False,
+    )
+    rx_actions = [a for a in res.actions if a.purpose == "RX"]
+    assert len(rx_actions) == 1
+    assert rx_actions[0].amount == D("0.1")
+

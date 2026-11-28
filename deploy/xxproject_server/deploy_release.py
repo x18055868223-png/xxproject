@@ -847,10 +847,30 @@ def _restart_managed_daemons(
     return restarted, verified_pids
 
 
-def _sync_managed_timers(installed_units: list[str], release_dir: Path) -> list[str]:
+def _is_live_execution_host(prefix: Path) -> bool:
+    """Return True when systemd drop-ins on prefix configure LIVE mainnet execution."""
+    unit_dst_dir = prefix / "etc" / "systemd" / "system"
+    coord_dropin = unit_dst_dir / "astra-execution-coordinator.service.d" / "90-live-mainnet.conf"
+    if coord_dropin.is_file():
+        try:
+            txt = coord_dropin.read_text(encoding="utf-8")
+            if "--mode LIVE" in txt or "--mode=LIVE" in txt:
+                return True
+        except OSError:
+            pass
+    if (unit_dst_dir / "astra-player-sync.service.d" / "90-live-production.conf").is_file():
+        return True
+    return False
+
+
+def _sync_managed_timers(installed_units: list[str], release_dir: Path, *, prefix: Path = Path("/")) -> list[str]:
     synced: list[str] = []
     units_dir = release_dir / "deploy" / "xxproject_server" / "systemd_units_unified"
+    live_host = _is_live_execution_host(prefix)
     for timer in sorted(u for u in installed_units if u.endswith(".timer")):
+        if live_host and timer == "astra-player-settle.timer":
+            subprocess.run(["systemctl", "disable", "--now", timer], check=False)
+            continue
         subprocess.run(["systemctl", "enable", timer], check=True)
         cur = subprocess.run(["systemctl", "is-active", timer], capture_output=True, text=True, check=False)
         active_state = cur.stdout.strip()
@@ -893,7 +913,10 @@ def _install_systemd_units(
             dropin_dir = unit_dst_dir / f"{src.name}.d"
             if dropin_dir.is_dir():
                 for dropin_file in sorted(p for p in dropin_dir.iterdir() if p.is_file()):
-                    if exec_active and src.name == "astra-workbench-v20.service" and dropin_file.name == "60-exec-control.conf":
+                    if exec_active and (
+                        (src.name == "astra-workbench-v20.service" and dropin_file.name in {"60-exec-control.conf", "90-live-production.conf"})
+                        or (src.name in {"astra-player-sync.service", "astra-player-deal.service"} and dropin_file.name == "90-live-production.conf")
+                    ):
                         continue
                     backup_dir = app_root / "unit_backups" / release_id / f"{src.name}.d"
                     backup_dir.mkdir(parents=True, exist_ok=True)
@@ -1054,25 +1077,38 @@ def _is_clean_settled_post_rollback_store(db_path: Path) -> bool:
         conn.close()
 
 
-def _has_no_in_flight_commands(db_path: Path) -> bool:
-    """True only when SQLite proves 0 commands in UNKNOWN/OPEN states."""
+def _inspect_sqlite_in_flight_commands(db_path: Path) -> tuple[bool, int]:
+    """Return (no_unknown_or_non_tp_open, tp_open_count) from SQLite commands table."""
     import sqlite3
 
     try:
         conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=2.0)
     except Exception:
-        return False
+        return False, 0
     try:
-        open_cmd = int(
+        blocking = int(
             conn.execute(
-                "SELECT COUNT(*) FROM commands WHERE status IN ('PREPARED_UNKNOWN','SUBMIT_UNKNOWN','OPEN','CANCEL_UNKNOWN')"
+                "SELECT COUNT(*) FROM commands "
+                "WHERE status IN ('PREPARED_UNKNOWN','SUBMIT_UNKNOWN','CANCEL_UNKNOWN') "
+                "OR (status = 'OPEN' AND purpose != 'TP')"
             ).fetchone()[0]
         )
-        return open_cmd == 0
+        tp_open = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM commands WHERE status = 'OPEN' AND purpose = 'TP'"
+            ).fetchone()[0]
+        )
+        return blocking == 0, tp_open
     except Exception:
-        return False
+        return False, 0
     finally:
         conn.close()
+
+
+def _has_no_in_flight_commands(db_path: Path) -> bool:
+    """True only when SQLite proves 0 commands in UNKNOWN/OPEN states."""
+    clean, tp_open = _inspect_sqlite_in_flight_commands(db_path)
+    return clean and tp_open == 0
 
 
 def _check_execution_deploy_safety(
@@ -1117,13 +1153,65 @@ def _check_execution_deploy_safety(
         if (
             allow_active_episode_hotfix
             and type(data.get("active_or_unknown_commands_count")) is int
-            and data["active_or_unknown_commands_count"] == 0
             and type(data.get("open_orders_count")) is int
-            and data["open_orders_count"] == 0
             and db_path.is_file()
-            and _has_no_in_flight_commands(db_path)
         ):
-            return {**data, "active_episode_hotfix_override": True}
+            sqlite_clean, tp_open_count = _inspect_sqlite_in_flight_commands(db_path)
+            if (
+                sqlite_clean
+                and data["open_orders_count"] == tp_open_count
+                and data["active_or_unknown_commands_count"] == tp_open_count
+            ):
+                status_src: dict[str, Any] = {}
+                if pub_status_path.is_file():
+                    try:
+                        loaded_pub = json.loads(pub_status_path.read_text(encoding="utf-8"))
+                        if isinstance(loaded_pub, dict):
+                            status_src = loaded_pub
+                    except Exception:
+                        status_src = {}
+                # Prefer live /health-fresh fields directly; fall back to public_status.json only if fresh.
+                live_complete = all(k in data for k in ("health", "writes_enabled", "stale")) and (
+                    tp_open_count == 0 or "open_or_unknown_commands" in data
+                )
+                pub_stale = False
+                if not live_complete and status_src:
+                    pub_gen = status_src.get("generated_at_ms")
+                    ref_now = data.get("server_time_ms") if type(data.get("server_time_ms")) is int else int(time.time() * 1000)
+                    if type(pub_gen) is int:
+                        pub_age = ref_now - pub_gen
+                        pub_stale = pub_age > 120_000 or pub_age < -5_000
+                merged_status = {
+                    **status_src,
+                    **{
+                        k: v
+                        for k, v in data.items()
+                        if k in {"health", "writes_enabled", "stale", "open_or_unknown_commands", "active_episode"}
+                    },
+                }
+                active_ep_blk = merged_status.get("active_episode") if isinstance(merged_status.get("active_episode"), dict) else {}
+                raw_cmds = merged_status.get("open_or_unknown_commands")
+                if raw_cmds is None:
+                    raw_cmds = active_ep_blk.get("open_or_unknown_commands")
+                if raw_cmds is None and tp_open_count == 0:
+                    raw_cmds = []
+                if (
+                    merged_status.get("health") == "OK"
+                    and merged_status.get("writes_enabled") is True
+                    and not bool(merged_status.get("stale"))
+                    and not pub_stale
+                    and isinstance(raw_cmds, list)
+                    and len(raw_cmds) == tp_open_count
+                    and all(
+                        isinstance(c, dict) and c.get("status") == "OPEN" and c.get("purpose") == "TP"
+                        for c in raw_cmds
+                    )
+                ):
+                    return {
+                        **data,
+                        "active_episode_hotfix_override": True,
+                        "tp_open_orders_count": tp_open_count,
+                    }
         raise RuntimeError(f"UNSAFE_EXECUTION_STATE: active_live_exposure_or_commands payload={data}")
     return data
 
@@ -1238,7 +1326,7 @@ def cmd_install(
             restarted_services, verified_service_pids = _restart_managed_daemons(
                 app_root, release_id, prefix=prefix, with_execution=with_execution
             )
-            synced_timers = _sync_managed_timers(units, target_dir)
+            synced_timers = _sync_managed_timers(units, target_dir, prefix=prefix)
         keep_set = {x for x in (release_id, prev_id) if x} | _active_release_ids_in_use(app_root, prefix)
         pruned = _prune_old_releases(app_root, keep_ids=keep_set, keep_count=keep_releases)
 
@@ -1263,6 +1351,7 @@ def cmd_install(
         }
         if isinstance(exec_safety, dict) and exec_safety.get("active_episode_hotfix_override") is True:
             receipt["active_episode_hotfix_override"] = True
+            receipt["tp_open_orders_count"] = int(exec_safety.get("tp_open_orders_count") or 0)
         _append_receipt(app_root, receipt)
         return receipt
 
@@ -1353,7 +1442,7 @@ def cmd_rollback(
             restarted_services, verified_service_pids = _restart_managed_daemons(
                 app_root, str(target_id), prefix=prefix, with_execution=with_execution
             )
-            synced_timers = _sync_managed_timers(units, target_dir)
+            synced_timers = _sync_managed_timers(units, target_dir, prefix=prefix)
 
         receipt = {
             "action": "rollback",

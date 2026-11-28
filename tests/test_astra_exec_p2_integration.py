@@ -447,6 +447,7 @@ def _build_p5_dossier(
     credit_btc: Decimal | None = D("0.0028"),
     link_state: str = "SHADOW_LOCK_CREATED",
     decision: str = "Accept",
+    decision_id: str | None = None,
 ) -> Path:
     d_dir = root / "dossiers" / dossier_id
     hand_dir = d_dir / "hands" / hand_id
@@ -461,9 +462,10 @@ def _build_p5_dossier(
     raw_sha = hashlib.sha256(raw_txt.encode("utf-8")).hexdigest()
     (hand_dir / "raw.txt").write_text(raw_txt, encoding="utf-8")
 
+    eff_dec_id = decision_id or f"dec_{hand_id}"
     dec_obj = {
-        "attempt_id": "dec_attempt_001",
-        "decision_id": "dec_attempt_001",
+        "attempt_id": eff_dec_id,
+        "decision_id": eff_dec_id,
         "decided_at_ms": decided_at_ms,
         "decision": decision,
         "chosen_side": side,
@@ -519,7 +521,7 @@ def _build_p5_dossier(
         "origin": {
             "dossier_id": dossier_id,
             "hand_id": hand_id,
-            "decision_id": "dec_attempt_001",
+            "decision_id": eff_dec_id,
             "dossier_episode_id": ep_id,
             "decision_sha256": dec_sha,
             "condition_sha256": cond_sha,
@@ -3931,5 +3933,216 @@ def test_tx_from_deribit_handles_string_dict_and_none_info() -> None:
     tx_none = coord_mod._tx_from_deribit(none_row)
     assert tx_none.settlement_price is None
     assert tx_none.info == {}
+
+
+def test_live_cutover_dedup_shadow_fence_and_persistent_auth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify decision dedup across repeat scans/restart/settlement, shadow hand fence, persistent auth, and blank env sanitization."""
+    # 1. Decision dedup across repeat scans, restart, and post-settlement
+    venue = _setup_venue()
+    st, adp, coord, dos_root = _new_coord(tmp_path / "dedup", venue, budget_cap_btc="0.20", max_qty_btc="0.1")
+    try:
+        _build_p5_dossier(dos_root, hand_id="hand_dup_1", ep_id="ep_dup_1", decided_at_ms=venue.server_time_ms - 5_000)
+        _drive(coord, venue, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=4, dt_ms=50)
+        ep1 = st.get_latest_episode()
+        assert ep1 is not None and ep1.decision_id and ep1.decision_sha256
+
+        # Settle via AI_REVOKE
+        _write_p5_event(dos_root, ep_id="ep_dup_1", kind="AI_REVOKE", ts_ms=venue.server_time_ms)
+        venue.set_book("BTC-25NOV26-62000-P", bid="0.0080", bid_size="5.0", ask="0.0085", ask_size="5.0", mark_price="0.0083", max_price="0.05")
+        _drive(coord, venue, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=6, dt_ms=500)
+        assert st.get_episode(ep1.episode_id).cashflow_settled is True  # type: ignore[union-attr]
+
+        # Repeat scan + fast poll trigger + coordinator restart must NOT re-admit consumed decision/hand
+        c_map, _ = coord._scan_dossiers()
+        assert coord.has_fast_poll_trigger(None, c_map, venue.server_time_ms) is False
+        coord.run_tick(now_ms=venue.server_time_ms + 1_000)
+        assert len(_all_episodes(st)) == 1
+        st.close()
+
+        st_re = store.ExecutionStore(tmp_path / "dedup" / "exec.sqlite3")
+        coord_re = coord_mod.ExecutionCoordinator(
+            mode="TESTNET", env_tag="tn", subaccount_id="sub1", store=st_re, adapter=adp,
+            status_path=tmp_path / "dedup" / "status.json", dossier_root=dos_root,
+        )
+        coord_re.startup_init(initial_entry_armed=True, now_ms=venue.server_time_ms + 2_000)
+        # Also test new hand_id sharing same decision_id/decision_sha256 or p5_episode_id is blocked
+        _build_p5_dossier(dos_root, hand_id="hand_dup_2_diff", ep_id="ep_dup_1", decided_at_ms=venue.server_time_ms + 2_000)
+        c_map2, _ = coord_re._scan_dossiers()
+        assert coord_re.has_fast_poll_trigger(None, c_map2, venue.server_time_ms + 2_000) is False
+        coord_re.run_tick(now_ms=venue.server_time_ms + 2_000)
+        assert len(_all_episodes(st_re)) == 1
+        st_re.close()
+    finally:
+        try:
+            st.close()
+        except Exception:
+            pass
+
+    # 2. Pre-cutover shadow-terminal hand exclusion (SHADOW_EXITED event, shadow_exit.json, terminal.json)
+    for marker_kind in ("SHADOW_EXITED", "shadow_exit.json", "terminal.json"):
+        sub = tmp_path / f"fence_{marker_kind.replace('.', '_')}"
+        v_f = _setup_venue()
+        st_f, _adp_f, c_f, dos_f = _new_coord(sub, v_f, budget_cap_btc="0.20", max_qty_btc="0.1")
+        try:
+            _build_p5_dossier(dos_f, hand_id="hand_fence", ep_id="ep_fence", decided_at_ms=v_f.server_time_ms - 1_000)
+            if marker_kind == "SHADOW_EXITED":
+                _write_p5_event(dos_f, ep_id="ep_fence", kind="SHADOW_EXITED", ts_ms=v_f.server_time_ms)
+            else:
+                (dos_f / "dossiers" / "Deribit_BTC_20261125T080000Z" / "hands" / "hand_fence" / "tracking" / marker_kind).write_text("{}", encoding="utf-8")
+            c_f.run_tick(now_ms=v_f.server_time_ms + 100)
+            assert _all_episodes(st_f) == []
+            assert c_f._last_reject_reason == "SHADOW_TERMINAL_HAND_EXCLUDED"
+        finally:
+            st_f.close()
+
+    # 3. Persistent auth & safe arming while active episode holds margin
+    v_a, adp_a, ws_a = _make_live_spm_wire_adapter(balance_btc=D("0.0065"))
+    dos_a = tmp_path / "dos_auth"
+    dos_a.mkdir(parents=True, exist_ok=True)
+    _build_p5_dossier(
+        dos_a,
+        dossier_id="Deribit_BTC_20261129T080000Z",
+        short_inst="BTC-29NOV26-58500-P",
+        long_inst="BTC-29NOV26-56500-P",
+        short_strike=58500,
+        long_strike=56500,
+        expiry_ms=v_a._specs["BTC-29NOV26-58500-P"].expiry_ms,
+        decided_at_ms=v_a.server_time_ms - 5_000,
+        credit_btc=D("0.00095"),
+    )
+    st_a = store.ExecutionStore(tmp_path / "auth.sqlite3")
+    try:
+        c_a = coord_mod.ExecutionCoordinator(
+            mode="LIVE", env_tag="live", subaccount_id="900001", allow_main_account=True,
+            store=st_a, adapter=adp_a, status_path=tmp_path / "auth_status.json", dossier_root=dos_a,
+        )
+        c_a.startup_init(initial_entry_armed=True, initial_budget_cap_btc=D("0.0065"), initial_max_qty_btc=D("0.1"), now_ms=v_a.server_time_ms)
+        c_a.run_tick(now_ms=v_a.server_time_ms)
+        ep_a = st_a.get_active_episode()
+        assert ep_a is not None
+        # Margin occupied by active episode -> available_funds_btc drops below cap, while balance remains >= cap
+        ws_a["avail_override"] = D("0.0020")
+
+        # Restart with initial_entry_armed=True & same cap/qty must stay armed (no handle_capital_policy failure)
+        c_a2 = coord_mod.ExecutionCoordinator(
+            mode="LIVE", env_tag="live", subaccount_id="900001", allow_main_account=True,
+            store=st_a, adapter=adp_a, status_path=tmp_path / "auth_status.json", dossier_root=dos_a,
+        )
+        c_a2.startup_init(initial_entry_armed=True, initial_budget_cap_btc=D("0.0065"), initial_max_qty_btc=D("0.1"), now_ms=v_a.server_time_ms + 100)
+        assert st_a.get_capital_auth().entry_armed is True and c_a2._last_error is None
+
+        # Operator pauses, restarts with initial_entry_armed=True -> stays paused; then re-arms while active holds margin -> succeeds
+        c_a2.handle_capital_policy({"entry_armed": False, "operator": "op"}, now_ms=v_a.server_time_ms + 200, run_tick_after=False)
+        c_a2.startup_init(initial_entry_armed=True, now_ms=v_a.server_time_ms + 300)
+        assert st_a.get_capital_auth().entry_armed is False
+        res_rearm = c_a2.handle_capital_policy(
+            {"entry_armed": True, "budget_cap_btc": "0.0065", "max_qty_btc": "0.1", "operator": "op"},
+            now_ms=v_a.server_time_ms + 400, run_tick_after=False,
+        )
+        assert res_rearm["entry_armed"] is True
+
+        # When active episode is settled (active is None), available_funds_btc < new_cap MUST still fail!
+        st_a.conn.execute("UPDATE episodes SET cashflow_settled=1 WHERE episode_id=?", (ep_a.episode_id,))
+        with pytest.raises(ValueError, match="subaccount_funds_below_budget_cap"):
+            c_a2.handle_capital_policy(
+                {"entry_armed": True, "budget_cap_btc": "0.0065", "max_qty_btc": "0.1", "reset_grant_baseline": True, "operator": "op"},
+                now_ms=v_a.server_time_ms + 500, run_tick_after=False,
+            )
+    finally:
+        st_a.close()
+
+    # 4. Blank ASTRA_EXEC_ENTRY_ARMED env var does not crash argparse choices=("0", "1")
+    monkeypatch.setenv("ASTRA_EXEC_ENTRY_ARMED", "")
+    rc = coord_mod.main([
+        "--mode", "SHADOW_ONLY",
+        "--db", str(tmp_path / "cli_blank.sqlite3"),
+        "--status-path", str(tmp_path / "cli_blank_status.json"),
+        "--once",
+    ])
+    assert rc == 0
+
+
+def test_contract_b_status_slot_occupancy_and_settled_ledger_generation(tmp_path: Path) -> None:
+    """Contract B: slot_occupancy, extended active_episode/history_episodes, and atomic 0644 settled_ledger.json across TP, REVOKE, and expiry."""
+    venue = _setup_venue()
+    status_path = tmp_path / "status" / "public_status.json"
+    settled_path = status_path.parent / "settled_ledger.json"
+    st = store.ExecutionStore(tmp_path / "cb.sqlite3")
+    adp = SimExchangeAdapter(venue)
+    dos_root = tmp_path / "dos_cb"
+    coord = coord_mod.ExecutionCoordinator(
+        mode="TESTNET", env_tag="tn", subaccount_id="sub-tn-1", store=st, adapter=adp,
+        status_path=status_path, dossier_root=dos_root,
+    )
+    try:
+        coord.startup_init(now_ms=venue.server_time_ms)
+        coord.handle_capital_policy(
+            {"entry_armed": True, "budget_cap_btc": "0.20", "max_qty_btc": "0.1", "operator": "op"},
+            now_ms=venue.server_time_ms, run_tick_after=False,
+        )
+        # Idle status check
+        idle_st = coord.run_tick(now_ms=venue.server_time_ms)
+        assert idle_st["slot_occupancy"] == {"active_count": 0, "max_active": 1, "occupied": False}
+        assert settled_path.exists()
+        assert json.loads(settled_path.read_text(encoding="utf-8"))["schema"] == "astra_exec_settled_ledger@1.0.0"
+
+        # Episode 1: TP early exit
+        _build_p5_dossier(dos_root, hand_id="hand_cb_1", ep_id="ep_cb_1", decided_at_ms=venue.server_time_ms - 5_000)
+        act_st = _drive(coord, venue, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=4, dt_ms=50)
+        assert act_st["slot_occupancy"] == {"active_count": 1, "max_active": 1, "occupied": True}
+        act_ep = act_st["active_episode"]
+        assert act_ep["mode"] == "TESTNET" and act_ep["env"] == "tn"
+        assert act_ep["has_real_fill"] is True and D(act_ep["ep_filled_btc"]) == D("0.1") and D(act_ep["es_filled_btc"]) == D("0.1")
+        assert isinstance(act_ep["step_notes"], list)
+
+        # Fill TP on short leg then unwind LX
+        tp_cmd1 = next(c for c in st.get_commands(act_ep["episode_id"]) if c.purpose == "TP" and c.status == contracts.CommandStatus.OPEN)
+        venue.fill_resting_order(tp_cmd1.label, D("0.1"), price=tp_cmd1.limit_price, liquidity="M")
+        venue.set_book("BTC-25NOV26-60000-P", bid="0.0010", bid_size="5.0", ask="0.0012", ask_size="5.0", mark_price="0.0011", max_price="0.05")
+        _drive(coord, venue, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=8, dt_ms=500)
+        assert st.get_episode(act_ep["episode_id"]).cashflow_settled is True  # type: ignore[union-attr]
+
+        # Episode 2: AI_REVOKE exit
+        venue.set_book("BTC-25NOV26-62000-P", bid="0.0044", bid_size="5.0", ask="0.0046", ask_size="5.0", mark_price="0.0045", max_price="0.05")
+        venue.set_book("BTC-25NOV26-60000-P", bid="0.0011", bid_size="5.0", ask="0.0013", ask_size="5.0", mark_price="0.0012", max_price="0.05")
+        _build_p5_dossier(dos_root, hand_id="hand_cb_2", ep_id="ep_cb_2", decided_at_ms=venue.server_time_ms - 5_000)
+        _drive(coord, venue, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=4, dt_ms=50)
+        ep2 = st.get_active_episode()
+        assert ep2 is not None and ep2.hand_id == "hand_cb_2"
+        _write_p5_event(dos_root, ep_id="ep_cb_2", kind="AI_REVOKE", ts_ms=venue.server_time_ms)
+        venue.set_book("BTC-25NOV26-62000-P", bid="0.0080", bid_size="5.0", ask="0.0085", ask_size="5.0", mark_price="0.0083", max_price="0.05")
+        _drive(coord, venue, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=6, dt_ms=500)
+        assert st.get_episode(ep2.episode_id).cashflow_settled is True  # type: ignore[union-attr]
+
+        # Episode 3: Natural expiry settlement
+        venue.set_book("BTC-25NOV26-62000-P", bid="0.0044", bid_size="5.0", ask="0.0046", ask_size="5.0", mark_price="0.0045", max_price="0.05")
+        venue.set_book("BTC-25NOV26-60000-P", bid="0.0011", bid_size="5.0", ask="0.0013", ask_size="5.0", mark_price="0.0012", max_price="0.05")
+        _build_p5_dossier(dos_root, hand_id="hand_cb_3", ep_id="ep_cb_3", decided_at_ms=venue.server_time_ms - 5_000)
+        _drive(coord, venue, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=4, dt_ms=50)
+        ep3 = st.get_active_episode()
+        assert ep3 is not None and ep3.hand_id == "hand_cb_3"
+        venue.set_server_time(ep3.expiry_ms + 1_000)
+        venue.expire_at_settlement(D("64000"))
+        final_st = coord.run_tick(now_ms=venue.server_time_ms)
+
+        assert final_st["slot_occupancy"]["occupied"] is False
+        reasons = {h["hand_id"]: h["actual_exit_reason"] for h in final_st["history_episodes"]}
+        assert reasons["hand_cb_1"] == "TP_FILLED_EARLY_EXIT"
+        assert reasons["hand_cb_2"] == "AI_REVOKE_EXIT"
+        assert reasons["hand_cb_3"] == "NATURAL_EXPIRY_SETTLED"
+        for h in final_st["history_episodes"]:
+            assert {"episode_id", "hand_id", "p5_episode_id", "mode", "env", "ep_filled_btc", "es_filled_btc", "has_real_fill", "realized_closed_pnl_btc", "settlement_pnl_btc", "cashflow_btc", "trades_missing_tx_log_count", "entry_spot_usd"} <= set(h)
+
+        # Delete settled_ledger.json and emit again -> recreated automatically
+        settled_path.unlink()
+        coord.run_tick(now_ms=venue.server_time_ms + 2_000)
+        assert settled_path.exists()
+        sl_doc = json.loads(settled_path.read_text(encoding="utf-8"))
+        assert len(sl_doc["episodes"]) == 3
+        for item in sl_doc["episodes"]:
+            assert "ledger" in item and "commands" in item and len(item["commands"]) >= 1
+    finally:
+        st.close()
+
 
 

@@ -3930,6 +3930,27 @@ class AstraWorkbench:
             self._locked_refresh_error = exc.code
             return
         episodes = [summary for summary in listed if summary.get("status") == locked_store.ACTIVE]
+        live_by_hand: dict[str, dict[str, Any]] = {}
+        try:
+            _, live_by_hand, _, _, _, _ = self._live_execution_index()
+        except Exception:
+            live_by_hand = {}
+        remaining_active = []
+        for summary in episodes:
+            hand_id = str(((summary.get("ai_shadow") or {}).get("hand_id") or "")).strip()
+            live_match = live_by_hand.get(hand_id) if hand_id else None
+            if (
+                isinstance(live_match, Mapping)
+                and live_match.get("cashflow_settled") is True
+                and str(live_match.get("mode") or "").upper() in self.LIVE_MODES
+            ):
+                try:
+                    self.locked_candidates.stop(summary["episode_id"], now_ms=now_ms, stop_reason="live_episode_settled")
+                    continue
+                except Exception:
+                    pass
+            remaining_active.append(summary)
+        episodes = remaining_active
         # A paused or failed policy is not sampled, but it still ends at expiry, so it is
         # settled and aged out by retention like any other.
         for summary in listed:
@@ -4105,6 +4126,391 @@ class AstraWorkbench:
                 "last_compaction": deepcopy(self._last_compaction)}
 
     LOCK_FLAT_USD = 10.0
+    LIVE_MODES = frozenset({"LIVE", "MAINNET"})
+
+    @staticmethod
+    def _exec_float(value: Any) -> float | None:
+        if isinstance(value, bool) or value is None:
+            return None
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            return None
+        return num if math.isfinite(num) else None
+
+    @staticmethod
+    def _exec_int(value: Any) -> int | None:
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        return value
+
+    @staticmethod
+    def _parse_strike_from_instrument(instrument_name: Any) -> float | None:
+        if not isinstance(instrument_name, str):
+            return None
+        parts = instrument_name.strip().split("-")
+        if len(parts) >= 4:
+            try:
+                num = float(parts[2])
+                return num if math.isfinite(num) else None
+            except ValueError:
+                return None
+        return None
+
+    @classmethod
+    def _ep_exec_mode(cls, ep: Mapping[str, Any], default_mode: Any = None) -> str:
+        raw = ep.get("mode") or ep.get("env") or default_mode
+        return str(raw or "").strip().upper()
+
+    @classmethod
+    def _is_mainnet_filled_exec(cls, summary: Mapping[str, Any]) -> bool:
+        mode = str(summary.get("mode") or "").strip().upper()
+        env = str(summary.get("env") or "").strip().upper()
+        if mode not in cls.LIVE_MODES and env not in cls.LIVE_MODES:
+            return False
+        ep_f = cls._exec_float(summary.get("ep_filled_btc")) or 0.0
+        es_f = cls._exec_float(summary.get("es_filled_btc")) or 0.0
+        matched = cls._exec_float(summary.get("matched_qty_btc")) or 0.0
+        return ep_f > 0 or es_f > 0 or matched > 0
+
+    def _read_settled_ledger(self) -> dict[str, Any]:
+        """Read sibling settled_ledger.json (read-only); never raises."""
+        empty: dict[str, Any] = {"schema": "astra_exec_settled_ledger@1.0.0", "episodes": []}
+        status_path = self.config.exec_status_path
+        if status_path is None:
+            return empty
+        ledger_path = status_path.parent / "settled_ledger.json"
+        if not ledger_path.is_file():
+            return empty
+        try:
+            data = json.loads(ledger_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            return empty
+        if not isinstance(data, Mapping) or not isinstance(data.get("episodes"), list):
+            return empty
+        return {"schema": data.get("schema") or "astra_exec_settled_ledger@1.0.0",
+                "episodes": [dict(ep) for ep in data["episodes"] if isinstance(ep, Mapping)]}
+
+    @classmethod
+    def _summarize_live_execution(cls, raw_ep: Mapping[str, Any], *, default_mode: Any = None) -> dict[str, Any]:
+        ledger = raw_ep.get("ledger") if isinstance(raw_ep.get("ledger"), Mapping) else {}
+        entry = ledger.get("entry") if isinstance(ledger.get("entry"), Mapping) else {}
+        acct = ledger.get("accounting") if isinstance(ledger.get("accounting"), Mapping) else {}
+        val_raw = acct.get("valuation") if isinstance(acct.get("valuation"), Mapping) else raw_ep.get("valuation")
+        valuation = deepcopy(dict(val_raw)) if isinstance(val_raw, Mapping) else None
+
+        ep_filled = cls._exec_float(entry.get("ep_filled_btc"))
+        if ep_filled is None:
+            ep_filled = cls._exec_float(raw_ep.get("ep_filled_btc"))
+        es_filled = cls._exec_float(entry.get("es_filled_btc"))
+        if es_filled is None:
+            es_filled = cls._exec_float(raw_ep.get("es_filled_btc"))
+        matched_qty = cls._exec_float(entry.get("matched_qty_btc"))
+        if matched_qty is None:
+            matched_qty = cls._exec_float(raw_ep.get("matched_qty_btc"))
+        matched_net_credit = cls._exec_float(entry.get("matched_net_credit_btc"))
+        if matched_net_credit is None:
+            matched_net_credit = cls._exec_float(raw_ep.get("matched_net_credit_btc"))
+        unmatched_prot_qty = cls._exec_float(entry.get("unmatched_prot_qty_btc"))
+        if unmatched_prot_qty is None:
+            unmatched_prot_qty = cls._exec_float(raw_ep.get("unmatched_prot_qty_btc"))
+        unmatched_prot_cost = cls._exec_float(entry.get("unmatched_prot_cost_btc"))
+        if unmatched_prot_cost is None:
+            unmatched_prot_cost = cls._exec_float(acct.get("unmatched_prot_cost_btc"))
+        if unmatched_prot_cost is None:
+            unmatched_prot_cost = cls._exec_float(raw_ep.get("unmatched_prot_cost_btc"))
+
+        realized_pnl = cls._exec_float(acct.get("episode_total_realized_pnl_btc"))
+        if realized_pnl is None:
+            realized_pnl = cls._exec_float(raw_ep.get("realized_pnl_btc"))
+        if realized_pnl is None:
+            realized_pnl = cls._exec_float(acct.get("realized_closed_pnl_btc"))
+        realized_closed = cls._exec_float(acct.get("realized_closed_pnl_btc"))
+        if realized_closed is None:
+            realized_closed = cls._exec_float(raw_ep.get("realized_closed_pnl_btc"))
+
+        u_mark = cls._exec_float(acct.get("unrealized_mark_pnl_btc"))
+        u_exec = cls._exec_float(acct.get("unrealized_executable_pnl_btc"))
+        t_mark = cls._exec_float(acct.get("total_mtm_mark_pnl_btc"))
+        t_exec = cls._exec_float(acct.get("total_mtm_executable_pnl_btc"))
+        actual_fees = cls._exec_float(acct.get("actual_fees_btc"))
+        if actual_fees is None:
+            actual_fees = cls._exec_float(raw_ep.get("actual_fees_btc"))
+        settlement_pnl = cls._exec_float(acct.get("settlement_pnl_btc"))
+        if settlement_pnl is None:
+            settlement_pnl = cls._exec_float(raw_ep.get("settlement_pnl_btc"))
+        cashflow = cls._exec_float(acct.get("cashflow_btc"))
+        if cashflow is None:
+            cashflow = cls._exec_float(raw_ep.get("cashflow_btc"))
+        open_entry_credit = cls._exec_float(acct.get("open_entry_credit_btc"))
+
+        entry_started_at_ms = cls._exec_int(raw_ep.get("entry_started_at_ms")) or cls._exec_int(entry.get("entry_started_at_ms"))
+        if entry_started_at_ms is None:
+            times: list[int] = []
+            for row in (ledger.get("trades") or raw_ep.get("trades") or []):
+                if isinstance(row, Mapping):
+                    for k in ("timestamp_ms", "ts_ms", "timestamp", "executed_at_ms", "recorded_at_ms"):
+                        v = cls._exec_int(row.get(k))
+                        if v is not None:
+                            times.append(v)
+            for row in (raw_ep.get("commands") or []):
+                if isinstance(row, Mapping):
+                    for k in ("filled_at_ms", "created_at_ms", "submitted_at_ms"):
+                        v = cls._exec_int(row.get(k))
+                        if v is not None:
+                            times.append(v)
+            if times:
+                entry_started_at_ms = min(times)
+        if entry_started_at_ms is None:
+            entry_started_at_ms = cls._exec_int(raw_ep.get("created_at_ms"))
+
+        short_inst = raw_ep.get("short_instrument")
+        long_inst = raw_ep.get("long_instrument")
+        short_strike = cls._exec_float(raw_ep.get("short_strike_usd"))
+        if short_strike is None:
+            short_strike = cls._parse_strike_from_instrument(short_inst)
+        long_strike = cls._exec_float(raw_ep.get("long_strike_usd"))
+        if long_strike is None:
+            long_strike = cls._parse_strike_from_instrument(long_inst)
+        entry_spot = cls._exec_float(raw_ep.get("entry_spot_usd"))
+        if entry_spot is None:
+            entry_spot = cls._exec_float(entry.get("entry_spot_usd"))
+
+        mode_str = str(raw_ep.get("mode") or default_mode or "").strip().upper() or None
+        env_str = str(raw_ep.get("env") or "").strip().upper() or None
+        has_real_fill = bool(raw_ep.get("has_real_fill")) or (
+            (ep_filled or 0.0) > 0 or (es_filled or 0.0) > 0 or (matched_qty or 0.0) > 0
+        )
+        decision = raw_ep.get("decision") if isinstance(raw_ep.get("decision"), Mapping) else {}
+        decided_at = cls._exec_int(raw_ep.get("decided_at_ms")) or cls._exec_int(decision.get("decided_at_ms"))
+
+        return {
+            "exec_episode_id": raw_ep.get("episode_id"),
+            "hand_id": raw_ep.get("hand_id"),
+            "dossier_id": raw_ep.get("dossier_id"),
+            "p5_episode_id": raw_ep.get("p5_episode_id"),
+            "mode": mode_str,
+            "env": env_str,
+            "phase": raw_ep.get("phase"),
+            "cashflow_settled": raw_ep.get("cashflow_settled"),
+            "short_liability_cleared": raw_ep.get("short_liability_cleared"),
+            "inventory_cleared": raw_ep.get("inventory_cleared"),
+            "ep_filled_btc": ep_filled,
+            "es_filled_btc": es_filled,
+            "matched_qty_btc": matched_qty,
+            "has_real_fill": has_real_fill,
+            "short_pos_btc": raw_ep.get("short_pos_btc"),
+            "prot_pos_btc": raw_ep.get("prot_pos_btc"),
+            "matched_net_credit_btc": matched_net_credit,
+            "open_entry_credit_btc": open_entry_credit,
+            "unmatched_prot_qty_btc": unmatched_prot_qty,
+            "unmatched_prot_cost_btc": unmatched_prot_cost,
+            "realized_pnl_btc": realized_pnl,
+            "realized_closed_pnl_btc": realized_closed,
+            "unrealized_mark_pnl_btc": u_mark,
+            "unrealized_executable_pnl_btc": u_exec,
+            "total_mtm_mark_pnl_btc": t_mark,
+            "total_mtm_executable_pnl_btc": t_exec,
+            "actual_fees_btc": actual_fees,
+            "settlement_pnl_btc": settlement_pnl,
+            "cashflow_btc": cashflow,
+            "valuation": valuation,
+            "entry": deepcopy(dict(entry)) if entry else {},
+            "tp": deepcopy(dict(raw_ep["tp"])) if isinstance(raw_ep.get("tp"), Mapping) else None,
+            "revoke": deepcopy(dict(raw_ep["revoke"])) if isinstance(raw_ep.get("revoke"), Mapping) else None,
+            "residual": deepcopy(dict(raw_ep["residual"])) if isinstance(raw_ep.get("residual"), Mapping) else None,
+            "terminal_outcome": raw_ep.get("terminal_outcome"),
+            "actual_exit_reason": raw_ep.get("actual_exit_reason"),
+            "exit_latch_reason": raw_ep.get("exit_latch_reason"),
+            "entry_closure_reason": raw_ep.get("entry_closure_reason"),
+            "entry_started_at_ms": entry_started_at_ms,
+            "updated_at_ms": cls._exec_int(raw_ep.get("updated_at_ms")),
+            "entry_spot_usd": entry_spot,
+            "step_notes": deepcopy(raw_ep.get("step_notes")) if raw_ep.get("step_notes") is not None else None,
+            "side": raw_ep.get("side"),
+            "short_instrument": short_inst,
+            "long_instrument": long_inst,
+            "short_strike_usd": short_strike,
+            "long_strike_usd": long_strike,
+            "expiry_ms": cls._exec_int(raw_ep.get("expiry_ms")),
+            "decided_at_ms": decided_at,
+            "target_qty_btc": cls._exec_float(raw_ep.get("target_qty_btc")),
+        }
+
+    def _live_execution_index(
+        self, exec_status: Mapping[str, Any] | None = None
+    ) -> tuple[dict[str, Any], dict[Any, dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[Any, dict[str, Any]]]:
+        """Single-source join index across public_status.json (active + history) and settled_ledger.json."""
+        status = dict(exec_status) if exec_status is not None else self._read_public_exec_status()
+        settled = self._read_settled_ledger()
+        default_mode = status.get("mode")
+
+        raw_by_exec_id: dict[str, dict[str, Any]] = {}
+        # Settled ledger first (has full ledger, trades, commands, two_stage_settlement)
+        for ep in settled.get("episodes") or []:
+            if isinstance(ep, Mapping) and ep.get("episode_id"):
+                raw_by_exec_id[str(ep["episode_id"])] = deepcopy(dict(ep))
+        # History episodes merge (preferring settled_ledger's fuller structures where present)
+        for ep in status.get("history_episodes") or []:
+            if not isinstance(ep, Mapping) or not ep.get("episode_id"):
+                continue
+            eid = str(ep["episode_id"])
+            if eid in raw_by_exec_id:
+                merged = dict(ep)
+                merged.update({k: v for k, v in raw_by_exec_id[eid].items() if v is not None})
+                raw_by_exec_id[eid] = merged
+            else:
+                raw_by_exec_id[eid] = deepcopy(dict(ep))
+        # Active episode always takes precedence
+        active_ep = status.get("active_episode")
+        if isinstance(active_ep, Mapping) and active_ep.get("episode_id"):
+            raw_by_exec_id[str(active_ep["episode_id"])] = deepcopy(dict(active_ep))
+
+        by_exec_id: dict[str, dict[str, Any]] = {}
+        mainnet_filled_episodes: list[dict[str, Any]] = []
+        by_hand_id: dict[Any, dict[str, Any]] = {}
+        all_live_by_hand: dict[Any, dict[str, Any]] = {}
+
+        def _put_hand(target: dict[Any, dict[str, Any]], summary: dict[str, Any]) -> None:
+            hid = summary.get("hand_id")
+            did = summary.get("dossier_id")
+            if not hid:
+                return
+            keys = [(did, hid), hid] if did else [hid]
+            for key in keys:
+                prev = target.get(key)
+                if prev is None:
+                    target[key] = summary
+                    continue
+                prev_active = prev.get("cashflow_settled") is not True
+                cur_active = summary.get("cashflow_settled") is not True
+                prev_ts = prev.get("updated_at_ms") or prev.get("entry_started_at_ms") or 0
+                cur_ts = summary.get("updated_at_ms") or summary.get("entry_started_at_ms") or 0
+                if (cur_active and not prev_active) or (cur_active == prev_active and cur_ts >= prev_ts):
+                    target[key] = summary
+
+        for eid, raw_ep in raw_by_exec_id.items():
+            summary = self._summarize_live_execution(raw_ep, default_mode=default_mode)
+            by_exec_id[eid] = summary
+            mode = str(summary.get("mode") or "").upper()
+            env = str(summary.get("env") or "").upper()
+            if mode in self.LIVE_MODES or env in self.LIVE_MODES:
+                _put_hand(all_live_by_hand, summary)
+            if self._is_mainnet_filled_exec(summary):
+                mainnet_filled_episodes.append(summary)
+                _put_hand(by_hand_id, summary)
+
+        mainnet_filled_episodes.sort(
+            key=lambda item: (item.get("entry_started_at_ms") or item.get("updated_at_ms") or 0),
+            reverse=True,
+        )
+        return status, by_hand_id, mainnet_filled_episodes, by_exec_id, raw_by_exec_id, all_live_by_hand
+
+    def _live_outcome(self, live_summary: Mapping[str, Any], exec_status: Mapping[str, Any]) -> dict[str, Any]:
+        val = live_summary.get("valuation") if isinstance(live_summary.get("valuation"), Mapping) else {}
+        spot = self._exec_float(val.get("spot_usd")) or self._exec_float(live_summary.get("entry_spot_usd"))
+        realized = self._exec_float(live_summary.get("realized_pnl_btc"))
+        u_mark = self._exec_float(live_summary.get("unrealized_mark_pnl_btc"))
+        u_exec = self._exec_float(live_summary.get("unrealized_executable_pnl_btc"))
+        stale = bool(val.get("stale")) or bool(exec_status.get("stale"))
+        missing_reasons = list(val.get("missing_reasons") or []) if isinstance(val.get("missing_reasons"), list) else []
+        out: dict[str, Any] = {
+            "verdict": None,
+            "basis": None,
+            "flat_band_usd": self.LOCK_FLAT_USD,
+            "pnl_btc": None,
+            "realized_pnl_btc": realized,
+            "unrealized_mark_pnl_btc": u_mark,
+            "unrealized_executable_pnl_btc": u_exec,
+            "valuation_asof_ms": self._exec_int(val.get("valuation_asof_ms")) or live_summary.get("updated_at_ms"),
+            "valuation_stale": stale,
+            "missing_reasons": missing_reasons,
+        }
+        pnl_btc: float | None = None
+        if live_summary.get("cashflow_settled") is True:
+            if realized is not None:
+                out["basis"] = "live_realized"
+                pnl_btc = realized
+            else:
+                out["basis"] = "live_valuation_missing"
+        elif stale:
+            out["basis"] = "live_valuation_stale"
+        else:
+            pref = str(val.get("preferred_basis") or "").upper()
+            if pref.startswith("EXECUTABLE") and u_exec is not None:
+                out["basis"] = "live_unrealized_executable"
+                pnl_btc = u_exec
+            elif u_mark is not None:
+                out["basis"] = "live_unrealized_mark"
+                pnl_btc = u_mark
+            elif u_exec is not None:
+                out["basis"] = "live_unrealized_executable"
+                pnl_btc = u_exec
+            else:
+                out["basis"] = "live_valuation_missing"
+        out["pnl_btc"] = pnl_btc
+        if pnl_btc is not None:
+            if spot is not None and spot > 0:
+                usd_val = pnl_btc * spot
+                out["verdict"] = ("flat" if abs(usd_val) <= self.LOCK_FLAT_USD
+                                  else "profit" if usd_val > 0 else "loss")
+            else:
+                out["verdict"] = "flat" if pnl_btc == 0 else ("profit" if pnl_btc > 0 else "loss")
+        return out
+
+    @classmethod
+    def _synthesize_exec_episode(
+        cls,
+        summary: Mapping[str, Any],
+        outcome: Mapping[str, Any],
+        ai_mgmt: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        exec_id = str(summary.get("exec_episode_id") or "")
+        settled = summary.get("cashflow_settled") is True
+        did, hid = summary.get("dossier_id"), summary.get("hand_id")
+        contract = {
+            "side": summary.get("side"),
+            "short_instrument": summary.get("short_instrument"),
+            "long_instrument": summary.get("long_instrument"),
+            "short_strike_usd": summary.get("short_strike_usd"),
+            "long_strike_usd": summary.get("long_strike_usd"),
+            "expiry_ms": summary.get("expiry_ms"),
+            "quantity_btc": summary.get("matched_qty_btc") or summary.get("target_qty_btc") or summary.get("ep_filled_btc"),
+        }
+        ep: dict[str, Any] = {
+            "episode_id": f"exec_{exec_id}",
+            "synthesized": True,
+            "status": "expired" if settled else "active",
+            "created_at_ms": summary.get("entry_started_at_ms") or summary.get("decided_at_ms") or summary.get("updated_at_ms") or 0,
+            "latest_decision_asof_ms": outcome.get("valuation_asof_ms") or summary.get("updated_at_ms"),
+            "point_count": 0,
+            "gap_count": 0,
+            "contract": contract,
+            "live_execution": deepcopy(dict(summary)),
+            "outcome": dict(outcome),
+        }
+        if did and hid:
+            ep["ai_shadow"] = {
+                "dossier_id": did,
+                "hand_id": hid,
+                "decided_at_ms": summary.get("decided_at_ms"),
+            }
+            if ai_mgmt is not None:
+                ep["ai_dossier_management"] = ai_mgmt
+        return ep
+
+    def _match_live_for_episode(
+        self, episode: Mapping[str, Any], by_hand_id: Mapping[Any, dict[str, Any]]
+    ) -> dict[str, Any] | None:
+        shadow = episode.get("ai_shadow") if isinstance(episode.get("ai_shadow"), Mapping) else None
+        if not shadow:
+            return None
+        did, hid = shadow.get("dossier_id"), shadow.get("hand_id")
+        if did and hid and (did, hid) in by_hand_id:
+            return by_hand_id[(did, hid)]
+        if hid and hid in by_hand_id:
+            return by_hand_id[hid]
+        return None
 
     def _series_tail_metrics(self, episode_id: str) -> Mapping[str, Any] | None:
         """Metrics of the newest series row, read from the file's tail only (cached per file version)."""
@@ -4242,16 +4648,43 @@ class AstraWorkbench:
             verified = self.decision_paths.verification_for_episode()
         except Exception:
             verified = {}
+        try:
+            exec_status, by_hand_id, mainnet_filled, _, _, _ = self._live_execution_index()
+        except Exception:
+            exec_status, by_hand_id, mainnet_filled = {}, {}, []
+
+        matched_exec_ids: set[str] = set()
         for episode in episodes:
             if isinstance(episode, dict):
                 if episode.get("ai_shadow"):
                     episode["ai_shadow"].pop("counter_excerpt", None)
                     episode["ai_dossier_management"] = self._ai_dossier_management(episode, detail=False)
-                try:
-                    episode["outcome"] = self._lock_outcome(episode, settlements)
-                except Exception:
-                    episode["outcome"] = {"verdict": None, "basis": None}
+                live_summary = self._match_live_for_episode(episode, by_hand_id)
+                if live_summary is not None:
+                    if live_summary.get("exec_episode_id"):
+                        matched_exec_ids.add(str(live_summary["exec_episode_id"]))
+                    episode["live_execution"] = deepcopy(live_summary)
+                    try:
+                        episode["outcome"] = self._live_outcome(live_summary, exec_status)
+                    except Exception:
+                        episode["outcome"] = {"verdict": None, "basis": "live_valuation_missing"}
+                else:
+                    try:
+                        episode["outcome"] = self._lock_outcome(episode, settlements)
+                    except Exception:
+                        episode["outcome"] = {"verdict": None, "basis": None}
                 episode["verification_id"] = verified.get(episode.get("episode_id"))
+
+        for summary in mainnet_filled:
+            eid = str(summary.get("exec_episode_id") or "")
+            if not eid or eid in matched_exec_ids:
+                continue
+            outcome = self._live_outcome(summary, exec_status)
+            stub_shadow = ({"ai_shadow": {"dossier_id": summary.get("dossier_id"), "hand_id": summary.get("hand_id")}}
+                           if summary.get("dossier_id") and summary.get("hand_id") else None)
+            ai_mgmt = self._ai_dossier_management(stub_shadow, detail=False) if stub_shadow else None
+            episodes.append(self._synthesize_exec_episode(summary, outcome, ai_mgmt=ai_mgmt))
+
         return {"schema": "locked_candidate_list@1.0.0", "episodes": episodes,
                 "error": error, "sample_interval_ms": self.config.locked_sample_interval_ms,
                 "max_active": self.config.locked_max_active, "max_samples": self.config.locked_max_samples,
@@ -4328,9 +4761,158 @@ class AstraWorkbench:
                        "space_gate": {"state": (view.get("space_gate") or {}).get("state")}}
         self.chain_audit.event(kind, self.clock_ms(), {k: v for k, v in detail.items() if v is not None}, context)
 
+    def _realign_metrics_for_live(self, metrics: Mapping[str, Any], pt_ts: int | None, live_summary: Mapping[str, Any]) -> dict[str, Any]:
+        """Recompute floating PnL / remaining credit / max profit from actual Mainnet fills."""
+        out = dict(metrics)
+        out["real_pnl_aligned"] = True
+        entry_started = self._exec_int(live_summary.get("entry_started_at_ms"))
+        settled_at = self._exec_int(live_summary.get("updated_at_ms")) if live_summary.get("cashflow_settled") is True else None
+        if entry_started is not None and isinstance(pt_ts, int) and pt_ts < entry_started:
+            out["float_pnl_btc"] = None
+            out["max_profit_btc"] = None
+            out["remaining_credit_btc"] = None
+            out["pre_live_fill"] = True
+            return out
+        if settled_at is not None and isinstance(pt_ts, int) and pt_ts > settled_at:
+            out["float_pnl_btc"] = None
+            out["max_profit_btc"] = None
+            out["remaining_credit_btc"] = None
+            out["post_live_settled"] = True
+            return out
+
+        ep_filled = self._exec_float(live_summary.get("ep_filled_btc")) or 0.0
+        es_filled = self._exec_float(live_summary.get("es_filled_btc")) or 0.0
+        matched_qty = self._exec_float(live_summary.get("matched_qty_btc")) or 0.0
+        matched_net_credit = self._exec_float(live_summary.get("matched_net_credit_btc"))
+        unmatched_prot_qty = self._exec_float(live_summary.get("unmatched_prot_qty_btc")) or 0.0
+        unmatched_prot_cost = self._exec_float(live_summary.get("unmatched_prot_cost_btc")) or 0.0
+        entry = live_summary.get("entry") if isinstance(live_summary.get("entry"), Mapping) else {}
+        avg_ep = self._exec_float(entry.get("avg_ep_price_btc"))
+        avg_es = self._exec_float(entry.get("avg_es_price_btc"))
+        if matched_net_credit is None and matched_qty > 0 and avg_es is not None and avg_ep is not None:
+            matched_net_credit = (avg_es - avg_ep) * matched_qty
+
+        short_mark = self._exec_float(out.get("short_mark_btc"))
+        long_mark = self._exec_float(out.get("long_mark_btc"))
+        raw_trades = live_summary.get("trades")
+        if isinstance(raw_trades, Sequence) and not isinstance(raw_trades, (str, bytes)) and isinstance(pt_ts, int):
+            timed_trades = [
+                t for t in raw_trades
+                if isinstance(t, Mapping)
+                and self._exec_int(t.get("timestamp_ms")) is not None
+                and self._exec_int(t.get("timestamp_ms")) <= pt_ts
+            ]
+            if timed_trades:
+                cum_cash = 0.0
+                cur_ep = 0.0
+                cur_es = 0.0
+                cur_close = 0.0
+                cur_lx = 0.0
+                cash_ok = True
+                for t in timed_trades:
+                    cd = self._exec_float(t.get("cash_delta_btc"))
+                    q = self._exec_float(t.get("qty_btc"))
+                    p = str(t.get("purpose") or "").upper()
+                    if cd is None or q is None:
+                        cash_ok = False
+                        break
+                    cum_cash += cd
+                    if p == "EP":
+                        cur_ep += q
+                    elif p == "ES":
+                        cur_es += q
+                    elif p in {"TP", "RX"}:
+                        cur_close += q
+                    elif p == "LX":
+                        cur_lx += q
+                if cash_ok:
+                    open_s = max(0.0, cur_es - cur_close)
+                    open_l = max(0.0, cur_ep - cur_lx)
+                    gaps: list[str] = []
+                    if open_s > 0 and short_mark is None:
+                        gaps.append("short_mark_missing")
+                    if open_l > 0 and long_mark is None:
+                        gaps.append("long_mark_missing")
+                    out["max_profit_btc"] = (
+                        (matched_net_credit - unmatched_prot_cost)
+                        if (cur_es > 0 and matched_net_credit is not None)
+                        else None
+                    )
+                    if not gaps:
+                        short_liability = (short_mark or 0.0) * open_s
+                        long_value = (long_mark or 0.0) * open_l
+                        out["remaining_credit_btc"] = (short_liability - long_value) if open_s > 0 else None
+                        out["float_pnl_btc"] = cum_cash + long_value - short_liability
+                        out["float_gaps"] = []
+                    else:
+                        out["remaining_credit_btc"] = None
+                        out["float_pnl_btc"] = None
+                        out["float_gaps"] = gaps
+                    return out
+        if matched_qty > 0:
+            gaps: list[str] = []
+            if matched_net_credit is None:
+                gaps.append("baseline_entry_after_fee_missing")
+            if short_mark is None:
+                gaps.append("short_mark_missing")
+            if long_mark is None:
+                gaps.append("long_mark_missing")
+            out["max_profit_btc"] = (matched_net_credit - unmatched_prot_cost) if matched_net_credit is not None else None
+            if not gaps:
+                remaining = (short_mark - long_mark) * matched_qty
+                unmatched_pnl = (long_mark * unmatched_prot_qty - unmatched_prot_cost) if unmatched_prot_qty > 0 else -unmatched_prot_cost
+                out["remaining_credit_btc"] = remaining
+                out["float_pnl_btc"] = matched_net_credit - remaining + unmatched_pnl
+                out["float_gaps"] = []
+            else:
+                out["remaining_credit_btc"] = None
+                out["float_pnl_btc"] = None
+                out["float_gaps"] = gaps
+        elif ep_filled > 0:
+            out["max_profit_btc"] = None
+            out["remaining_credit_btc"] = None
+            gaps = []
+            if long_mark is None:
+                gaps.append("long_mark_missing")
+            ep_cost = (avg_ep * ep_filled) if avg_ep is not None else (unmatched_prot_cost if unmatched_prot_cost > 0 else None)
+            if ep_cost is None:
+                gaps.append("entry_long_missing")
+            if not gaps:
+                out["float_pnl_btc"] = long_mark * ep_filled - ep_cost
+                out["float_gaps"] = []
+            else:
+                out["float_pnl_btc"] = None
+                out["float_gaps"] = gaps
+        elif es_filled > 0:
+            out["max_profit_btc"] = None
+            out["remaining_credit_btc"] = None
+            if short_mark is not None and avg_es is not None:
+                out["float_pnl_btc"] = (avg_es - short_mark) * es_filled
+                out["float_gaps"] = []
+            else:
+                out["float_pnl_btc"] = None
+                out["float_gaps"] = ["short_mark_missing"] if short_mark is None else ["entry_short_missing"]
+        return out
+
     def locked_candidate_series(self, episode_id: str, *, max_points: int = 480) -> dict[str, Any]:
         """Per-point metrics of one locked policy over time; no LLM, no market refresh."""
-        if not re.fullmatch(r"lce_[0-9a-f]{24}", str(episode_id or "")):
+        ep_id = str(episode_id or "")
+        if re.fullmatch(r"exec_[A-Za-z0-9_-]{1,80}", ep_id):
+            exec_status, _, _, by_exec_id, _, _ = self._live_execution_index()
+            raw_exec_id = ep_id[5:]
+            summary = by_exec_id.get(raw_exec_id)
+            if summary is None or not self._is_mainnet_filled_exec(summary):
+                raise WorkbenchError(404, "episode_not_found", "locked policy not found")
+            outcome = self._live_outcome(summary, exec_status)
+            synth = self._synthesize_exec_episode(summary, outcome)
+            return {"schema": locked_compare.SERIES_SCHEMA, "episode": synth,
+                    "live_execution": deepcopy(summary), "real_pnl_aligned": True,
+                    "settlement": None,
+                    "thesis_ledger": {"schema": thesis_ledger.SCHEMA, "status": "NO_SAMPLES", "theses": [], "llm_call_count": 0},
+                    "hold_review": None, "points": [], "gaps": [], "thinned": False,
+                    "retention": self.locked_retention_policy(),
+                    "unreadable_points": 0, "llm_call_count": 0, "execution_allowed": False}
+        if not re.fullmatch(r"lce_[0-9a-f]{24}", ep_id):
             raise WorkbenchError(400, "invalid_episode_id", "invalid locked policy id")
         try:
             index = self.locked_candidates.episode_observations(episode_id)
@@ -4385,6 +4967,21 @@ class AstraWorkbench:
                     snapshot = dict(cache)
                 # A GET never writes the locked store; retention backfills the series file.
                 self._save_series_cache(snapshot)
+        episode = index["episode"]
+        try:
+            _, by_hand_id, _, _, raw_by_exec_id, _ = self._live_execution_index()
+            live_summary = self._match_live_for_episode(episode, by_hand_id)
+            if live_summary is not None:
+                raw_ep_match = raw_by_exec_id.get(str(live_summary.get("exec_episode_id") or ""))
+                if isinstance(raw_ep_match, Mapping):
+                    raw_trades = (raw_ep_match.get("ledger") or {}).get("trades") if isinstance(raw_ep_match.get("ledger"), Mapping) else None
+                    if not isinstance(raw_trades, list):
+                        raw_trades = raw_ep_match.get("trades")
+                    if isinstance(raw_trades, list) and raw_trades:
+                        live_summary = {**live_summary, "trades": raw_trades}
+        except Exception:
+            live_summary = None
+
         series, unreadable = [], 0
         for row in points:
             pid = row["point_id"]
@@ -4393,6 +4990,9 @@ class AstraWorkbench:
             if metrics is None:
                 unreadable += 1
                 continue
+            pt_ts = self._exec_int(metrics.get("asof_ms")) or self._exec_int(row.get("recorded_at_ms"))
+            if live_summary is not None:
+                metrics = self._realign_metrics_for_live(metrics, pt_ts, live_summary)
             series.append({"step": row.get("step"), "recorded_at_ms": row.get("recorded_at_ms"),
                            "point_id": pid, **metrics})
         ledger_rows = []
@@ -4401,8 +5001,12 @@ class AstraWorkbench:
             metrics = next((m for m in (computed.get(pid), local.get(pid), cache.get(pid)) if _current_metrics(m)),
                            None) or local.get(pid) or cache.get(pid)
             if metrics is not None:
+                pt_ts = self._exec_int(metrics.get("asof_ms")) or self._exec_int(row.get("recorded_at_ms"))
+                if live_summary is not None:
+                    metrics = self._realign_metrics_for_live(metrics, pt_ts, live_summary)
+                    if metrics.get("post_live_settled"):
+                        continue
                 ledger_rows.append({"point_id": pid, "recorded_at_ms": row.get("recorded_at_ms"), "metrics": metrics})
-        episode = index["episode"]
         contract = episode.get("contract") if isinstance(episode.get("contract"), Mapping) else {}
         try:
             ledger = thesis_ledger.build(
@@ -4413,13 +5017,17 @@ class AstraWorkbench:
         except Exception as exc:
             ledger = {"schema": thesis_ledger.SCHEMA, "status": "ERROR", "error_type": type(exc).__name__,
                       "theses": [], "llm_call_count": 0}
-        return {"schema": locked_compare.SERIES_SCHEMA, "episode": index["episode"],
-                "settlement": self.locked_settlements().get(episode_id),
-                "thesis_ledger": ledger,
-                "hold_review": self.hold_review_state(episode_id, episode=episode, ledger=ledger),
-                "points": series, "gaps": gaps, "thinned": len(points) < total_points,
-                "retention": self.locked_retention_policy(),
-                "unreadable_points": unreadable, "llm_call_count": 0, "execution_allowed": False}
+        out = {"schema": locked_compare.SERIES_SCHEMA, "episode": index["episode"],
+               "settlement": None if live_summary is not None else self.locked_settlements().get(episode_id),
+               "thesis_ledger": ledger,
+               "hold_review": self.hold_review_state(episode_id, episode=episode, ledger=ledger),
+               "points": series, "gaps": gaps, "thinned": len(points) < total_points,
+               "retention": self.locked_retention_policy(),
+               "unreadable_points": unreadable, "llm_call_count": 0, "execution_allowed": False}
+        if live_summary is not None:
+            out["live_execution"] = deepcopy(live_summary)
+            out["real_pnl_aligned"] = True
+        return out
 
     def _warm_series_metrics(self, episode: Mapping[str, Any], point: Mapping[str, Any], *,
                              point_id: str | None = None) -> dict[str, Any] | None:
@@ -4460,6 +5068,11 @@ class AstraWorkbench:
     def _settle_expired_locks(self, now_ms: int) -> None:
         """After expiry: delivery price -> terminal payout -> t0 net credit minus payout. Never raises."""
         try:
+            if os.environ.get("ASTRA_SHADOW_SETTLEMENT_ENABLED", "1").strip() == "0":
+                return
+            exec_mode = str(self._read_public_exec_status().get("mode") or "").strip().upper()
+            if exec_mode in self.LIVE_MODES:
+                return
             settled = self.locked_settlements()
             pending = [e for e in self.locked_candidates.list()
                        if (e.get("status") == "expired" or (e.get("status") == "stopped" and e.get("ai_shadow")))
@@ -4547,6 +5160,54 @@ class AstraWorkbench:
             raise WorkbenchError(404, "episode_not_found", "locked policy not found")
         if episode.get("index_error"):
             raise WorkbenchError(409, "index_integrity_error", "this policy index is unavailable")
+
+        live_exec = episode.get("live_execution") if isinstance(episode.get("live_execution"), Mapping) else None
+        raw_exec: dict[str, Any] | None = None
+        if live_exec is not None and live_exec.get("exec_episode_id"):
+            try:
+                _, _, _, _, raw_by_exec_id, _ = self._live_execution_index()
+                raw_exec = raw_by_exec_id.get(str(live_exec["exec_episode_id"]))
+            except Exception:
+                raw_exec = None
+
+        if episode.get("synthesized") and live_exec is not None:
+            c = episode.get("contract") if isinstance(episode.get("contract"), Mapping) else {}
+            ks, kl = c.get("short_strike_usd"), c.get("long_strike_usd")
+            width = abs(float(ks) - float(kl)) if isinstance(ks, (int, float)) and isinstance(kl, (int, float)) else None
+            expiry = c.get("expiry_ms")
+            now_ms = self.clock_ms()
+            val = live_exec.get("valuation") if isinstance(live_exec.get("valuation"), Mapping) else {}
+            return {
+                "schema": locked_compare.SCHEMA,
+                "synthesized": True,
+                "episode": deepcopy(episode),
+                "fixed_contract": {**dict(c), "width_usd": width},
+                "baseline": {"asof_ms": live_exec.get("entry_started_at_ms")},
+                "latest": {"asof_ms": val.get("valuation_asof_ms") or live_exec.get("updated_at_ms")},
+                "overview": {
+                    "remaining_to_expiry_ms": max(0, expiry - now_ms) if isinstance(expiry, int) else None,
+                    "reference_result": {},
+                    "path_now": None,
+                },
+                "rows": [],
+                "explanations": {},
+                "process": {"observed_count": 0, "gaps": []},
+                "sampling": {
+                    "interval_ms": self.config.locked_sample_interval_ms,
+                    "sampler_thread": self._sampler_running,
+                    "retention": self.locked_retention_policy(),
+                    "collector_error": self._locked_refresh_error or self._last_refresh_error,
+                    "max_active": self.config.locked_max_active,
+                },
+                "limitations_cn": [],
+                "settlement": None,
+                "live_execution": deepcopy(dict(live_exec)),
+                "trades": deepcopy((raw_exec or {}).get("trades") or []),
+                "commands": deepcopy((raw_exec or {}).get("commands") or (raw_exec or {}).get("open_or_unknown_commands") or []),
+                "two_stage_settlement": deepcopy(((raw_exec or {}).get("ledger") or {}).get("two_stage_settlement")),
+                "llm_call_count": 0,
+            }
+
         # Only selected files are stat'ed; unchanged immutable points need not be
         # decompressed, replayed and projected for each reader/tab.
         paths = [self.locked_candidates.index_path, self.config.state_path]
@@ -4576,7 +5237,16 @@ class AstraWorkbench:
         else:
             result = cached[1]
         result = deepcopy(result)
-        result["settlement"] = self.locked_settlements().get(episode_id)
+        if live_exec is not None:
+            result["settlement"] = None
+            result["live_execution"] = deepcopy(dict(live_exec))
+            if isinstance(result.get("episode"), dict):
+                result["episode"]["live_execution"] = deepcopy(dict(live_exec))
+            result["trades"] = deepcopy((raw_exec or {}).get("trades") or [])
+            result["commands"] = deepcopy((raw_exec or {}).get("commands") or (raw_exec or {}).get("open_or_unknown_commands") or [])
+            result["two_stage_settlement"] = deepcopy(((raw_exec or {}).get("ledger") or {}).get("two_stage_settlement"))
+        else:
+            result["settlement"] = self.locked_settlements().get(episode_id)
         expiry = result.get("fixed_contract", {}).get("expiry_ms")
         if isinstance(expiry, int):
             result["overview"]["remaining_to_expiry_ms"] = max(0, expiry - self.clock_ms())
@@ -5547,15 +6217,32 @@ class AstraWorkbench:
                 link_rec = player_tracking.optional(hand / "tracking" / "link.json")
                 if not (isinstance(link_rec, dict) and link_rec.get("execution_allowed") is False):
                     raise player_tracking.Blocked("shadow_stop_authority_mismatch")
-                if not player_tracking.has_verified_shadow_revoke(hand):
+                live_settled = False
+                try:
+                    _, live_by_hand, _, _, _, _ = self._live_execution_index()
+                    live_match = live_by_hand.get(origin["hand_id"])
+                    live_settled = bool(
+                        isinstance(live_match, Mapping)
+                        and live_match.get("cashflow_settled") is True
+                        and str(live_match.get("mode") or "").upper() in self.LIVE_MODES
+                    )
+                except Exception:
+                    live_settled = False
+                if not live_settled and (hand / "tracking" / "live_settlement.json").is_file():
+                    live_settled = True
+                if not live_settled and not player_tracking.has_verified_shadow_revoke(hand):
                     raise player_tracking.Blocked("shadow_stop_unverified")
                 stopped = self.locked_candidates.stop(
                     episode["episode_id"],
                     now_ms=self.clock_ms(),
-                    stop_reason="shadow_revoked_terminal",
+                    stop_reason="live_episode_settled" if live_settled else "shadow_revoked_terminal",
                 )
                 self.invalidate_view_body()
-                return {"state": "SHADOW_STOPPED", "episode": stopped, "execution_allowed": False}
+                return {
+                    "state": "LIVE_STOPPED" if live_settled else "SHADOW_STOPPED",
+                    "episode": stopped,
+                    "execution_allowed": False,
+                }
             try:
                 point = self.locked_candidates.read_point(episode["t0_baseline_point_id"])
                 t0 = player_tracking.tracker_t0(origin, episode, point)
@@ -7683,12 +8370,12 @@ class AstraWorkbench:
             "last_reject_reason": None,
         }
 
-    def execution_live_status(self) -> dict[str, Any]:
-        """Read coordinator atomic public_status.json (read-only cockpit) and enforce server-side staleness."""
-        now_ms = int(self.clock_ms())
+    def _read_public_exec_status(self, now_ms: int | None = None) -> dict[str, Any]:
+        """Read coordinator atomic public_status.json (without locked_unfilled_hands enrichment)."""
+        now_ms = int(self.clock_ms()) if now_ms is None else int(now_ms)
         status_path = self.config.exec_status_path
         if status_path is None:
-            return {
+            out: dict[str, Any] = {
                 "schema": "astra_exec_status@1.0.0",
                 "contract_version": "live-exec-behavior@1.2.0",
                 "cockpit_mode": "READ_ONLY",
@@ -7712,8 +8399,8 @@ class AstraWorkbench:
                 "active_episode": None,
                 "history_episodes": [],
             }
-        if not status_path.is_file():
-            return {
+        elif not status_path.is_file():
+            out = {
                 "schema": "astra_exec_status@1.0.0",
                 "contract_version": "live-exec-behavior@1.2.0",
                 "cockpit_mode": "READ_ONLY",
@@ -7737,54 +8424,177 @@ class AstraWorkbench:
                 "active_episode": None,
                 "history_episodes": [],
             }
+        else:
+            try:
+                data = json.loads(status_path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("status_not_dict")
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                out = {
+                    "schema": "astra_exec_status@1.0.0",
+                    "contract_version": "live-exec-behavior@1.2.0",
+                    "cockpit_mode": "READ_ONLY",
+                    "mode": "SHADOW_ONLY",
+                    "writes_enabled": False,
+                    "writes_disabled_reason": None,
+                    "manual_takeover_required": False,
+                    "lifecycle_view": "IDLE",
+                    "generated_at_ms": now_ms,
+                    "facts_asof_ms": None,
+                    "stale_after_ms": self.config.exec_stale_after_ms,
+                    "stale": True,
+                    "status_age_ms": None,
+                    "facts_age_ms": None,
+                    "health": "DISCONNECTED",
+                    "venue_connected": False,
+                    "last_error": f"status_unreadable:{type(exc).__name__}",
+                    "subaccount_id": "",
+                    "capital_policy": self._default_capital_policy_view(),
+                    "account": None,
+                    "active_episode": None,
+                    "history_episodes": [],
+                }
+            else:
+                gen_ms = data.get("generated_at_ms")
+                facts_ms = data.get("facts_asof_ms")
+                stale_limit = int(data.get("stale_after_ms") or self.config.exec_stale_after_ms)
+                status_age = max(0, now_ms - int(gen_ms)) if isinstance(gen_ms, int) else None
+                facts_age = max(0, now_ms - int(facts_ms)) if isinstance(facts_ms, int) else None
+                is_stale = bool(
+                    status_age is None
+                    or status_age > stale_limit
+                    or (data.get("active_episode") is not None and (facts_age is None or facts_age > stale_limit))
+                )
+                out = deepcopy(data)
+                out.pop("pending_approval_candidates", None)
+                out.setdefault("cockpit_mode", "READ_ONLY")
+                out.setdefault("lifecycle_view", (out.get("active_episode") or {}).get("phase") or "IDLE")
+                out["status_age_ms"] = status_age
+                out["facts_age_ms"] = facts_age
+                out["stale"] = is_stale
+                if is_stale and out.get("health") in {"OK", "SHADOW_IDLE", None}:
+                    out["health"] = "STALE"
+
+        active_ep = out.get("active_episode")
+        if isinstance(active_ep, dict):
+            ledger = active_ep.get("ledger")
+            acct = ledger.get("accounting") if isinstance(ledger, dict) else None
+            val = acct.get("valuation") if isinstance(acct, dict) else None
+            if isinstance(val, dict):
+                val["stale"] = bool(val.get("stale")) or bool(out.get("stale"))
+        has_active = isinstance(active_ep, Mapping)
+        raw_occ = out.get("slot_occupancy") if isinstance(out.get("slot_occupancy"), Mapping) else {}
+        out["slot_occupancy"] = {
+            "active_count": int(raw_occ.get("active_count")) if isinstance(raw_occ.get("active_count"), int) else (1 if has_active else 0),
+            "max_active": int(raw_occ.get("max_active")) if isinstance(raw_occ.get("max_active"), int) else 1,
+            "occupied": bool(raw_occ.get("occupied")) if "occupied" in raw_occ else has_active,
+        }
+        return out
+
+    def _locked_unfilled_hands(
+        self,
+        exec_status: Mapping[str, Any],
+        all_live_by_hand: Mapping[Any, Mapping[str, Any]],
+        mainnet_filled_by_hand: Mapping[Any, Mapping[str, Any]],
+        now_ms: int,
+    ) -> list[dict[str, Any]]:
         try:
-            data = json.loads(status_path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                raise ValueError("status_not_dict")
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
-            return {
-                "schema": "astra_exec_status@1.0.0",
-                "contract_version": "live-exec-behavior@1.2.0",
-                "cockpit_mode": "READ_ONLY",
-                "mode": "SHADOW_ONLY",
-                "writes_enabled": False,
-                "writes_disabled_reason": None,
-                "manual_takeover_required": False,
-                "lifecycle_view": "IDLE",
-                "generated_at_ms": now_ms,
-                "facts_asof_ms": None,
-                "stale_after_ms": self.config.exec_stale_after_ms,
-                "stale": True,
-                "status_age_ms": None,
-                "facts_age_ms": None,
-                "health": "DISCONNECTED",
-                "venue_connected": False,
-                "last_error": f"status_unreadable:{type(exc).__name__}",
-                "subaccount_id": "",
-                "capital_policy": self._default_capital_policy_view(),
-                "account": None,
-                "active_episode": None,
-                "history_episodes": [],
-            }
-        gen_ms = data.get("generated_at_ms")
-        facts_ms = data.get("facts_asof_ms")
-        stale_limit = int(data.get("stale_after_ms") or self.config.exec_stale_after_ms)
-        status_age = max(0, now_ms - int(gen_ms)) if isinstance(gen_ms, int) else None
-        facts_age = max(0, now_ms - int(facts_ms)) if isinstance(facts_ms, int) else None
-        is_stale = bool(
-            status_age is None
-            or status_age > stale_limit
-            or (data.get("active_episode") is not None and (facts_age is None or facts_age > stale_limit))
-        )
-        out = dict(data)
-        out.pop("pending_approval_candidates", None)
-        out.setdefault("cockpit_mode", "READ_ONLY")
-        out.setdefault("lifecycle_view", (out.get("active_episode") or {}).get("phase") or "IDLE")
-        out["status_age_ms"] = status_age
-        out["facts_age_ms"] = facts_age
-        out["stale"] = is_stale
-        if is_stale and out.get("health") in {"OK", "SHADOW_IDLE", None}:
-            out["health"] = "STALE"
+            locked_list = self.locked_candidates.list()
+        except Exception:
+            return []
+        cap_policy = exec_status.get("capital_policy") if isinstance(exec_status.get("capital_policy"), Mapping) else {}
+        entry_armed = False if cap_policy.get("entry_paused") is True else cap_policy.get("entry_armed")
+        writes_enabled = exec_status.get("writes_enabled")
+        slot_occ = exec_status.get("slot_occupancy") if isinstance(exec_status.get("slot_occupancy"), Mapping) else {}
+        active_ep = exec_status.get("active_episode") if isinstance(exec_status.get("active_episode"), Mapping) else None
+        last_reject = cap_policy.get("last_reject_reason")
+
+        out: list[dict[str, Any]] = []
+        for ep in locked_list:
+            if not isinstance(ep, Mapping):
+                continue
+            shadow = ep.get("ai_shadow") if isinstance(ep.get("ai_shadow"), Mapping) else None
+            if not shadow or not shadow.get("hand_id"):
+                continue
+            did, hid = shadow.get("dossier_id"), shadow.get("hand_id")
+            if (did and (did, hid) in mainnet_filled_by_hand) or (hid in mainnet_filled_by_hand):
+                continue
+
+            live_ep = (all_live_by_hand.get((did, hid)) if did else None) or all_live_by_hand.get(hid)
+            contract = ep.get("contract") if isinstance(ep.get("contract"), Mapping) else {}
+            expiry_ms = self._exec_int(contract.get("expiry_ms"))
+            is_unexpired = ep.get("status") == "active" or (expiry_ms is not None and expiry_ms > now_ms)
+
+            recent_live_0_fill = False
+            if live_ep is not None:
+                upd_ms = self._exec_int(live_ep.get("updated_at_ms"))
+                recent_live_0_fill = (
+                    live_ep.get("cashflow_settled") is not True
+                    or (upd_ms is not None and now_ms - upd_ms <= 24 * 3_600_000)
+                    or (expiry_ms is not None and expiry_ms > now_ms - 24 * 3_600_000)
+                )
+            if not (recent_live_0_fill or (live_ep is None and is_unexpired)):
+                continue
+
+            decided_at_ms = self._exec_int(shadow.get("decided_at_ms")) or (
+                self._exec_int(live_ep.get("decided_at_ms")) if live_ep else None
+            )
+            if live_ep is not None:
+                if live_ep.get("cashflow_settled") is not True and active_ep and live_ep.get("exec_episode_id") == active_ep.get("episode_id"):
+                    stage_label = "建仓尝试中 · 0 成交"
+                    closure = active_ep.get("entry_closure_reason") or active_ep.get("entry_halt_reason")
+                    reason_text = f"执行局 {live_ep.get('exec_episode_id')} 正在建仓（{closure or '暂未成交'}）。"
+                else:
+                    stage_label = "零成交中止"
+                    closure = live_ep.get("entry_closure_reason") or live_ep.get("actual_exit_reason") or live_ep.get("terminal_outcome")
+                    reason_text = f"主网零成交中止（{closure or 'ABORTED_ZERO_FILL'}），未形成真实持仓。"
+            elif slot_occ.get("occupied") and active_ep is not None:
+                stage_label = "等待槽位 · 已有在途实盘局"
+                reason_text = f"当前已有在途执行局 {active_ep.get('episode_id')}（{active_ep.get('phase') or 'ACTIVE'}），单槽位占用中。"
+            elif writes_enabled is False:
+                stage_label = "写入已停用"
+                reason_text = f"执行器 writes_enabled=false（{exec_status.get('writes_disabled_reason') or '停写保护'}），不会新开仓。"
+            elif entry_armed is False:
+                stage_label = "新开仓已暂停"
+                reason_text = "新开仓已暂停（entry_armed=false）：出现 Accept 也不会自动开仓。"
+            elif last_reject:
+                stage_label = "资金或风控门未放行"
+                reason_text = f"最近拦截原因：{last_reject}"
+            elif decided_at_ms is not None and now_ms - decided_at_ms > 180_000:
+                stage_label = "已过 180 秒接单窗"
+                reason_text = "距 AI 牌手 Accept（decided_at_ms）已超过 P5 180 秒接单有效期，不再自动开仓。"
+            else:
+                stage_label = "等待执行器接单"
+                reason_text = "处于 P5 180 秒接单窗口内，等待执行器检查资金门并尝试建仓。"
+
+            out.append({
+                "dossier_id": did,
+                "hand_id": hid,
+                "tracker_episode_id": ep.get("episode_id"),
+                "exec_episode_id": live_ep.get("exec_episode_id") if live_ep else None,
+                "side": contract.get("side"),
+                "short_instrument": contract.get("short_instrument"),
+                "long_instrument": contract.get("long_instrument"),
+                "short_strike_usd": contract.get("short_strike_usd"),
+                "long_strike_usd": contract.get("long_strike_usd"),
+                "expiry_ms": expiry_ms,
+                "locked_at_ms": ep.get("created_at_ms"),
+                "decided_at_ms": decided_at_ms,
+                "stage_label": stage_label,
+                "reason_text": reason_text,
+            })
+        out.sort(key=lambda item: (item.get("locked_at_ms") or item.get("decided_at_ms") or 0), reverse=True)
+        return out
+
+    def execution_live_status(self) -> dict[str, Any]:
+        """Read coordinator atomic public_status.json (read-only cockpit) and enforce server-side staleness."""
+        now_ms = int(self.clock_ms())
+        out = self._read_public_exec_status(now_ms=now_ms)
+        try:
+            _, by_hand_id, _, _, _, all_live_by_hand = self._live_execution_index(out)
+            out["locked_unfilled_hands"] = self._locked_unfilled_hands(out, all_live_by_hand, by_hand_id, now_ms)
+        except Exception:
+            out["locked_unfilled_hands"] = []
         return out
 
 

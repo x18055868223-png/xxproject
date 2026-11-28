@@ -35,7 +35,7 @@ PARSER = 'public-excerpts@1'
 EVENTS = {'OBSERVATION', 'REVIEW_REQUIRED', 'CONDITION_TRIGGERED', 'CONDITION_NOT_TRIGGERED',
           'CONDITION_UNKNOWN', 'AI_HOLD', 'AI_REVOKE', 'AI_HOLD_UNKNOWN',
           'HOLD_REVIEW_FAILED', 'HOLD_REVIEW_QUEUED', 'HOLD_REVIEW_SKIPPED',
-          'ENTRY_REVALIDATED',
+          'ENTRY_REVALIDATED', 'LIVE_EXECUTION_ARCHIVED',
           'SHADOW_ACTION', 'SHADOW_EXITED', 'SIMULATED_ORDER', 'CORRECTION'}
 MANUAL_EVENTS = {kind for kind in EVENTS if not kind.startswith('CONDITION_')}
 KINDS = {'SCHEDULED', 'STARTUP_AD_HOC', 'AD_HOC', 'HISTORICAL_REPLAY', 'FIXTURE'}
@@ -1430,7 +1430,7 @@ class Dossiers:
         status = ('OPEN' if self.clock() < expiry else 'SETTLEMENT_PENDING' if not latest else
                   'CLOSED' if latest['classification'] in {'OFFICIAL', 'FIXTURE'} else 'UNVERIFIED')
         front = [f'# {folder.name}', '', f'到期 {utc(expiry).isoformat()} · {status}', '']
-        lines, counts, lock_counts = [], {}, {}
+        lines, counts, lock_counts, live_archived_hands = [], {}, {}, []
         for hand in hands:
             exp = read(hand / 'expected.json')
             decision = self.select(hand)
@@ -1472,13 +1472,24 @@ class Dossiers:
             if link:
                 lines[-1] += f" · [AI 推理审计](/#player-hand/{folder.name}/{hand.name})"
                 terminal = tracking / 'terminal.json'
+                live_settlement = tracking / 'live_settlement.json'
                 if terminal.is_file():
                     export = key(read(terminal)['export_id'])
                     archive = f"{prefix}/tracking/exports/{export}"
                     lines[-1] += f" · [追踪归档身份]({archive}/manifest.json) · [完整轨迹、缺口与结算]({archive}/trajectory.json)"
+                elif live_settlement.is_file():
+                    lines[-1] += f" · [实盘结算归档]({prefix}/tracking/live_settlement.json)"
                 else:
                     lines[-1] += f" · [打开锁定追踪](/#lock-{link['t0']['tracker_episode_id']})"
                 lines[-1] += f" · [锁定回执]({prefix}/tracking/link.json)"
+                if live_settlement.is_file():
+                    live_rec = read(live_settlement)
+                    live_archived_hands.append(hand.name)
+                    lines.append(
+                        f"  - 实盘终局 {live_rec.get('actual_exit_reason') or live_rec.get('terminal_outcome')}"
+                        f" · 已实现盈亏 {live_rec.get('realized_pnl_btc')} BTC"
+                        f" · [实盘结算归档]({prefix}/tracking/live_settlement.json)"
+                    )
             if (tracking / 'request.json').is_file():
                 lines.append(f"  - [影子锁定申请]({prefix}/tracking/request.json)")
             if (tracking / 'pending_lock.json').is_file():
@@ -1507,8 +1518,11 @@ class Dossiers:
         for review in sorted((folder / 'reviews').glob('*.json')):
             front.append(f'- [事后复盘]({review.relative_to(folder).as_posix()})')
         write(folder / 'summary.md', ('\n'.join(front) + '\n').encode(), replace=True)
-        write(folder / 'manifest.json', encode(dict(dossier_id=folder.name, expiry_ms=expiry, status=status,
-                                                    counts=counts, lock_counts=lock_counts)), replace=True)
+        manifest_doc = dict(dossier_id=folder.name, expiry_ms=expiry, status=status,
+                            counts=counts, lock_counts=lock_counts)
+        if live_archived_hands:
+            manifest_doc['live_archived_hands'] = live_archived_hands
+        write(folder / 'manifest.json', encode(manifest_doc), replace=True)
         return folder / 'summary.md'
 
 

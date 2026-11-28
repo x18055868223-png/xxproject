@@ -6,7 +6,7 @@ import { sideModel, mapModel, sourceHealth, reasonCn, hasReason, statusCn, appli
   consumerCn, sourceStatusCn, deckRows } from "./model.js";
 import { renderMap, legend, ladderTable } from "./map.js";
 import { coreFactors, backgroundItems } from "./factors.js";
-import { lockList, lockDetail, LOCK_LIST_LIMIT } from "./locks.js";
+import { lockList, lockDetail, LOCK_LIST_LIMIT, liveTrackingEpisodes, isLiveEpisodeActive, isLiveFilledEpisode } from "./locks.js";
 import { eventBand } from "./events.js";
 import { sessionStrip, warningBlock, timeLamp } from "./session.js";
 import { renderDecision as renderDecisionView, gateStepId } from "./decision.js";
@@ -111,16 +111,16 @@ async function load(force = false) {
   if (changed || state.error) render(); else { renderStrip(); renderBanners(); renderDecks(); renderExec(); }
   applyPlayerRoute();
   loadPlayerIndex();
-  // The newest active lock opens by itself once; an open, active lock stays current with the page.
+  // The newest active live lock opens by itself once; an open, active lock stays current with the page.
   const L = state.lock;
   if (!L.autoOpened && state.view && !FIXTURE) {
     L.autoOpened = true;
-    const active = (get(state.view, "locked_candidates.episodes") || []).filter((e) => e.status === "active")
+    const active = liveTrackerList().filter(isLiveEpisodeActive)
       .sort((a, b) => (b.created_at_ms || 0) - (a.created_at_ms || 0))[0];
     if (active && !L.id) { L.id = active.episode_id; renderLocks(); fetchLock(active.episode_id); }
   }
   const open = openEpisode();
-  if (open && open.status === "active" && !FIXTURE && L.loading !== open.episode_id) fetchLock(open.episode_id, { quiet: true });
+  if (open && (isLiveEpisodeActive(open) || open.status === "active") && !FIXTURE && L.loading !== open.episode_id) fetchLock(open.episode_id, { quiet: true });
   if (!FIXTURE && Date.now() - state.auditAt > 5 * 60_000) loadAudit();
   watchReview();
 }
@@ -169,6 +169,7 @@ async function loadExec(force = false) {
   }
   renderStrip();
   renderExec();
+  if (state.view) renderLocks();
   clearTimeout(E.timer);
   E.timer = !EXEC_SIMULATED && execNeedsFastPoll(E.status)
     ? setTimeout(() => { if (!document.hidden) loadExec(); }, EXEC_FAST_POLL_MS) : null;
@@ -283,7 +284,7 @@ function renderStrip() {
   const src = $("sources");
   setLamp(src, worst, health.length ? `持续来源 ${okCount}/${health.length} 正常` : "来源未知");
   src.title = health.filter((p) => p.level !== "ok").map((p) => `${p.id}：${sourceStatusCn(p.status)}`).join("；") || "持续采集的来源全部正常";
-  const activeLocks = (get(v, "locked_candidates.episodes") || []).filter((e) => e.status === "active").length;
+  const activeLocks = liveTrackerList().filter(isLiveEpisodeActive).length;
   const lk = $("lock-state");
   lk.hidden = !activeLocks;
   if (activeLocks) setLamp(lk, "ok", `追踪中 ${activeLocks}`);
@@ -1147,13 +1148,17 @@ function fetchPlayerModelInput(dossier, hand, reviewId = null) {
 }
 
 async function openTracker(id) {
-  if (!/^lce_[0-9a-f]{24}$/.test(id)) return;
+  if (!/^(?:lce_[0-9a-f]{24}|exec_[A-Za-z0-9_-]{1,80})$/.test(id)) return;
   routedHash = `#lock-${id}`;
   history.replaceState(null, "", routedHash);
   const L = state.lock;
-  L.id = id; L.confirm = null; L.linkMissing = false;
+  L.id = id; L.confirm = null; L.linkMissing = false; L.linkExcluded = null;
   if (!openEpisode()) await load(true);
-  L.linkMissing = !openEpisode();
+  if (!openEpisode()) {
+    const raw = (get(state.view, "locked_candidates.episodes") || []).find((e) => e.episode_id === id);
+    L.linkMissing = true;
+    L.linkExcluded = raw && !isLiveFilledEpisode(raw) ? raw : null;
+  }
   renderLocks();
   if (!L.linkMissing) await fetchLock(id);
   ($(`lock-${id}`) || $("lock-h")).scrollIntoView({ block: "start" });
@@ -1165,7 +1170,7 @@ function applyPlayerRoute() {
   if (!state.view || routedHash === hash) return;
   routedHash = hash;
   if (hash.startsWith("#player-hand/") && state.view.player_audit_available) showPlayerHand(hash.slice(13), true);
-  if (/^#lock-lce_[0-9a-f]{24}$/.test(hash)) openTracker(hash.slice(6));
+  if (/^#lock-(?:lce_[0-9a-f]{24}|exec_[A-Za-z0-9_-]{1,80})$/.test(hash)) openTracker(hash.slice(6));
 }
 
 /** The question sheet tab: the card's contract, or the one pinned from the audit step. */
@@ -1389,39 +1394,154 @@ function metaView(m, r) {
 }
 
 // ── lock tracking ────────────────────────────────
+function overlayLiveExecution(ep, status) {
+  const ae = status?.active_episode;
+  const le = ep?.live_execution;
+  if (!ae || !le) return ep;
+  const sameId = le.exec_episode_id && ae.episode_id && le.exec_episode_id === ae.episode_id;
+  const sameHand = ep.ai_shadow?.hand_id && ae.hand_id && ep.ai_shadow.hand_id === ae.hand_id
+    && (!ae.dossier_id || !ep.ai_shadow?.dossier_id || ae.dossier_id === ep.ai_shadow.dossier_id);
+  if (!sameId && !sameHand) return ep;
+  const entry = ae.ledger?.entry || {};
+  const acct = ae.ledger?.accounting || {};
+  const valRaw = acct.valuation || le.valuation || null;
+  const val = valRaw ? { ...valRaw, stale: Boolean(valRaw.stale) || Boolean(status.stale) } : null;
+  const nextLe = {
+    ...le,
+    phase: ae.phase ?? le.phase,
+    cashflow_settled: ae.cashflow_settled ?? le.cashflow_settled,
+    short_liability_cleared: ae.short_liability_cleared ?? le.short_liability_cleared,
+    inventory_cleared: ae.inventory_cleared ?? le.inventory_cleared,
+    ep_filled_btc: entry.ep_filled_btc ?? ae.ep_filled_btc ?? le.ep_filled_btc,
+    es_filled_btc: entry.es_filled_btc ?? ae.es_filled_btc ?? le.es_filled_btc,
+    matched_qty_btc: entry.matched_qty_btc ?? ae.matched_qty_btc ?? le.matched_qty_btc,
+    short_pos_btc: ae.short_pos_btc ?? le.short_pos_btc,
+    prot_pos_btc: ae.prot_pos_btc ?? le.prot_pos_btc,
+    matched_net_credit_btc: entry.matched_net_credit_btc ?? le.matched_net_credit_btc,
+    open_entry_credit_btc: acct.open_entry_credit_btc ?? le.open_entry_credit_btc,
+    realized_pnl_btc: acct.episode_total_realized_pnl_btc ?? le.realized_pnl_btc,
+    realized_closed_pnl_btc: acct.realized_closed_pnl_btc ?? le.realized_closed_pnl_btc,
+    unrealized_mark_pnl_btc: "unrealized_mark_pnl_btc" in acct ? acct.unrealized_mark_pnl_btc : le.unrealized_mark_pnl_btc,
+    unrealized_executable_pnl_btc: "unrealized_executable_pnl_btc" in acct ? acct.unrealized_executable_pnl_btc : le.unrealized_executable_pnl_btc,
+    total_mtm_mark_pnl_btc: "total_mtm_mark_pnl_btc" in acct ? acct.total_mtm_mark_pnl_btc : le.total_mtm_mark_pnl_btc,
+    total_mtm_executable_pnl_btc: "total_mtm_executable_pnl_btc" in acct ? acct.total_mtm_executable_pnl_btc : le.total_mtm_executable_pnl_btc,
+    actual_fees_btc: acct.actual_fees_btc ?? le.actual_fees_btc,
+    settlement_pnl_btc: acct.settlement_pnl_btc ?? le.settlement_pnl_btc,
+    cashflow_btc: acct.cashflow_btc ?? le.cashflow_btc,
+    valuation: val,
+    entry: Object.keys(entry).length ? entry : le.entry,
+    tp: ae.tp ?? le.tp,
+    revoke: ae.revoke ?? le.revoke,
+    residual: ae.residual ?? le.residual,
+    updated_at_ms: ae.updated_at_ms ?? le.updated_at_ms,
+  };
+  let nextOutcome = ep.outcome;
+  if (ep.outcome && typeof ep.outcome === "object") {
+    const uMark = nextLe.unrealized_mark_pnl_btc != null ? Number(nextLe.unrealized_mark_pnl_btc) : null;
+    const uExec = nextLe.unrealized_executable_pnl_btc != null ? Number(nextLe.unrealized_executable_pnl_btc) : null;
+    const realized = nextLe.realized_pnl_btc != null ? Number(nextLe.realized_pnl_btc) : null;
+    const stale = Boolean(val?.stale);
+    let basis = ep.outcome.basis;
+    let pnl = null;
+    if (nextLe.cashflow_settled === true) {
+      basis = Number.isFinite(realized) ? "live_realized" : "live_valuation_missing";
+      pnl = Number.isFinite(realized) ? realized : null;
+    } else if (stale) {
+      basis = "live_valuation_stale";
+    } else if (String(val?.preferred_basis || "").toUpperCase().startsWith("EXECUTABLE") && Number.isFinite(uExec)) {
+      basis = "live_unrealized_executable";
+      pnl = uExec;
+    } else if (Number.isFinite(uMark)) {
+      basis = "live_unrealized_mark";
+      pnl = uMark;
+    } else if (Number.isFinite(uExec)) {
+      basis = "live_unrealized_executable";
+      pnl = uExec;
+    } else {
+      basis = "live_valuation_missing";
+    }
+    nextOutcome = {
+      ...ep.outcome,
+      basis,
+      pnl_btc: pnl,
+      realized_pnl_btc: Number.isFinite(realized) ? realized : null,
+      unrealized_mark_pnl_btc: Number.isFinite(uMark) ? uMark : null,
+      unrealized_executable_pnl_btc: Number.isFinite(uExec) ? uExec : null,
+      valuation_asof_ms: val?.valuation_asof_ms ?? nextLe.updated_at_ms ?? ep.outcome.valuation_asof_ms,
+      valuation_stale: stale,
+      missing_reasons: Array.isArray(val?.missing_reasons) ? val.missing_reasons : [],
+    };
+  }
+  return {
+    ...ep,
+    live_execution: nextLe,
+    outcome: nextOutcome,
+    latest_decision_asof_ms: val?.valuation_asof_ms ?? nextLe.updated_at_ms ?? ep.latest_decision_asof_ms,
+  };
+}
+
+function liveTrackerList() {
+  const list = liveTrackingEpisodes(get(state.view, "locked_candidates.episodes") || []);
+  const status = !EXEC_SIMULATED ? state.exec.status : null;
+  if (!status?.active_episode) return list;
+  return list.map((ep) => overlayLiveExecution(ep, status));
+}
+
 function openEpisode() {
-  return (get(state.view, "locked_candidates.episodes") || []).find((e) => e.episode_id === state.lock.id) || null;
+  return liveTrackerList().find((e) => e.episode_id === state.lock.id) || null;
 }
 
 function renderLocks() {
   const box = clear($("locks"));
   if (!state.view) return;
-  const list = get(state.view, "locked_candidates.episodes") || [];
+  const list = liveTrackerList();
   const sum = $("lock-sum");
-  const active = list.filter((e) => e.status === "active").length;
+  const active = list.filter(isLiveEpisodeActive).length;
   sum.textContent = list.length
-    ? `${active} 条追踪中，共 ${list.length} 条（默认显示最近 ${LOCK_LIST_LIMIT} 条）。每条追踪到该期期权交割为止；点击一行展开锁定时与之后的变化。`
-    : "锁定后按同一合同持续采样到该期期权交割，比较锁定时与现在";
-  if (state.lock.linkMissing) box.append(h("p", { class: "empty pad", text: "本条追踪暂未出现在列表中。已归档的证据可在原手牌中查看。" }),
-    h("button", { class: "chip", type: "button", onclick: () => openTracker(state.lock.id) }, "重新检查列表"));
-  if (!list.length) { box.append(h("p", { class: "empty pad", text: "还没有锁定的合同。核验结论选“锁定追踪”，或在保单卡上直接锁定。" })); return; }
+    ? `${active} 条实盘进行中，共 ${list.length} 条（仅展示主网实盘已成交局，默认显示最近 ${LOCK_LIST_LIMIT} 条）。点击一行展开实盘账本与过程对照。`
+    : "仅展示主网实盘已成交局；历史纯影子与零成交未入场牌局不列入本列表。";
+  if (state.lock.linkMissing) {
+    const excluded = state.lock.linkExcluded;
+    const shadow = excluded && typeof excluded === "object" ? excluded.ai_shadow : null;
+    const msg = excluded
+      ? "该局为历史纯影子（或零成交）记录，已从「锁定追踪」实盘列表中排除；完整发牌、AI 推理与检查证据仍保留在对应手牌卷宗中。"
+      : "本条追踪暂未出现在列表中。已归档的证据可在原手牌中查看。";
+    const noticeRow = h("p", { class: "empty pad", text: msg });
+    box.append(noticeRow);
+    if (shadow?.dossier_id && shadow?.hand_id) {
+      box.append(h("a", {
+        href: `#player-hand/${encodeURIComponent(shadow.dossier_id)}/${encodeURIComponent(shadow.hand_id)}`,
+        class: "dp-jump",
+        onclick: (ev) => { ev.preventDefault(); showPlayerHand(playerRef(shadow), true); },
+      }, "返回原手牌卷宗查看完整证据"));
+    } else {
+      box.append(h("button", { class: "chip", type: "button", onclick: () => openTracker(state.lock.id) }, "重新检查列表"));
+    }
+  }
+  if (!list.length) { box.append(h("p", { class: "empty pad", text: "暂无实盘记录" })); return; }
   const L = state.lock;
   box.append(h("div", { class: "pad" }, lockList(list, {
     selected: L.id,
     showAll: !!L.showAll,
     onToggleAll: () => { L.showAll = !L.showAll; renderLocks(); },
     onOpen: (id) => { if (L.id === id) { L.id = null; renderLocks(); } else { L.id = id; L.confirm = null; renderLocks(); fetchLock(id); } },
-    renderDetail: (e) => lockDetail(L.details[e.episode_id], {
-      loading: L.loading === e.episode_id, error: L.errors[e.episode_id], session: state.session.authenticated && !FIXTURE,
-      series: L.series[e.episode_id], seriesError: L.seriesErrors[e.episode_id],
-      confirm: L.confirm, refresh: get(state.view, "refresh_timing"),
-      onAskStop: () => { L.confirm = "stop"; renderLocks(); },
-      onCancel: () => { L.confirm = null; renderLocks(); },
-      onStop: () => stopLock(e.episode_id),
-      onHoldReview: () => holdReview(e.episode_id), holdBusy: !!(L.holdBusy || {})[e.episode_id],
-      onPlayerAudit: (origin) => showPlayerHand(playerRef(origin), true),
-      onRelock: (ask) => { if (ask === "ask") { L.confirm = "relock"; renderLocks(); } else relock(e); },
-    }),
+    renderDetail: (e) => {
+      const detail = L.details[e.episode_id];
+      const mergedDetail = detail && e.live_execution
+        ? { ...detail, live_execution: e.live_execution, episode: { ...(detail.episode || {}), live_execution: e.live_execution } }
+        : detail;
+      return lockDetail(mergedDetail, {
+        loading: L.loading === e.episode_id, error: L.errors[e.episode_id], session: state.session.authenticated && !FIXTURE,
+        series: L.series[e.episode_id], seriesError: L.seriesErrors[e.episode_id],
+        confirm: L.confirm, refresh: get(state.view, "refresh_timing"),
+        onAskStop: () => { L.confirm = "stop"; renderLocks(); },
+        onCancel: () => { L.confirm = null; renderLocks(); },
+        onStop: () => stopLock(e.episode_id),
+        onHoldReview: () => holdReview(e.episode_id), holdBusy: !!(L.holdBusy || {})[e.episode_id],
+        onPlayerAudit: (origin) => showPlayerHand(playerRef(origin), true),
+        onRelock: (ask) => { if (ask === "ask") { L.confirm = "relock"; renderLocks(); } else relock(e); },
+      });
+    },
   })));
 }
 

@@ -2676,7 +2676,7 @@ def _build_revoke_quote_files(*, frozen, link_record, ep_meta, rev_decision, rev
 
 def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path=None, service=None, llm_config=None,
                            debounce_ms=review.DEFAULT_DEBOUNCE_MS, cooldown_ms=review.DEFAULT_COOLDOWN_MS,
-                           soft_budget=2, real_execution_context=None, live_budget_path=None):
+                           soft_budget=2, real_execution_context=None, live_budget_path=None, live_mode=None):
     """Detect A/B/C/D triggers, debounce/coalesce calls, run incremental HOLD/REVOKE/UNKNOWN review & shadow exit."""
     root = hand / 'tracking'
     link_record = load(root / 'link.json')
@@ -2687,6 +2687,7 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
     if frozen is None or decision is None:
         return None
     at = d.clock()
+    eff_live_mode = _resolve_eff_live_mode(live_mode, real_execution_context, now_ms=at)
     ep_meta = optional(episode / 'episode.json') or {}
     source_ctx = _source_entry_context(
         hand, side=frozen['contract'].get('side'), expiry_ms=frozen['contract'].get('expiry_ms')
@@ -2722,7 +2723,7 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
     prior_reviews, last_review = _load_prior_reviews_and_context(episode)
     verified_prior_revoke = next((r for r in reversed(prior_reviews) if _is_verified_revoke(r)), None)
     if verified_prior_revoke is not None:
-        if _can_auto_shadow_exit(link_record, ep_meta, verified_prior_revoke):
+        if not eff_live_mode and _can_auto_shadow_exit(link_record, ep_meta, verified_prior_revoke):
             with _short_writer(d):
                 _resume_revoke_action(d, episode, frozen, verified_prior_revoke)
             _ensure_shadow_exit_terminal(
@@ -2741,6 +2742,14 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
                 review_id=verified_prior_revoke['review_id'],
                 shadow_exited=True,
                 live_execution_active=bool(real_execution_context),
+            )
+        if eff_live_mode:
+            return dict(
+                action='ALREADY_REVOKED',
+                review_id=verified_prior_revoke['review_id'],
+                live_mode=True,
+                shadow_exit_suppressed=True,
+                exit_intent_only=bool(isinstance(link_record, dict) and link_record.get('execution_allowed') is True),
             )
         return dict(
             action='ALREADY_REVOKED',
@@ -2900,7 +2909,7 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
                     dossier.write(state_path, dossier.encode(prior_state), replace=True)
                 else:
                     o_revoke_quote = {}
-                    if o_verified_revoke:
+                    if o_verified_revoke and not eff_live_mode:
                         o_revoke_quote = _build_revoke_quote_files(
                             frozen=frozen, link_record=link_record, ep_meta=ep_meta,
                             rev_decision=o_decision, revoke_at=orphan_fin_ms, quote_pt=latest_pt,
@@ -3048,7 +3057,7 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
                 d.event(episode, q_id, 'HOLD_REVIEW_QUEUED', q_body, observed=at, available=at)
         if not action or not action.get('should_call'):
             if recovered_orphan_revoke is not None:
-                if _can_auto_shadow_exit(link_record, ep_meta, recovered_orphan_revoke[0]):
+                if not eff_live_mode and _can_auto_shadow_exit(link_record, ep_meta, recovered_orphan_revoke[0]):
                     _resume_revoke_action(d, episode, frozen, recovered_orphan_revoke[0])
             else:
                 out_idle = dict(triggers=triggers, action='QUEUED' if next_state.get('pending') else 'NO_TRIGGER',
@@ -3086,7 +3095,7 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
 
     if recovered_orphan_revoke is not None and idle_result is None:
         o_rev_dec, o_rev_snap = recovered_orphan_revoke
-        if _can_auto_shadow_exit(link_record, ep_meta, o_rev_dec):
+        if not eff_live_mode and _can_auto_shadow_exit(link_record, ep_meta, o_rev_dec):
             _ensure_shadow_exit_terminal(
                 d, hand, episode, frozen, link_record, o_rev_dec,
                 service=service, series_rows=series_rows, review_snapshot=o_rev_snap,
@@ -3098,6 +3107,15 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
                 review_id=o_rev_dec['review_id'],
                 shadow_exited=True,
                 live_execution_active=bool(real_execution_context),
+            )
+        if eff_live_mode:
+            return dict(
+                action='ALREADY_REVOKED',
+                recovered=True,
+                review_id=o_rev_dec['review_id'],
+                live_mode=True,
+                shadow_exit_suppressed=True,
+                exit_intent_only=bool(isinstance(link_record, dict) and link_record.get('execution_allowed') is True),
             )
         return dict(
             action='ALREADY_REVOKED',
@@ -3259,7 +3277,7 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
             fin_ms=fin_ms, packet_hash=packet_hash,
         )
         revoke_quote = {}
-        if verified_shadow_revoke:
+        if verified_shadow_revoke and not eff_live_mode:
             quote_pt = latest_pt
             if service is not None and d.clock() < frozen['contract']['expiry_ms']:
                 try:
@@ -3357,7 +3375,13 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
             d.event(episode, err_id, 'HOLD_REVIEW_FAILED', err_body, observed=req_ms, available=fin_ms)
         return dict(triggers=triggers, action='FAILED', review_id=rev_id, error=str(exc))
 
-    if verified_shadow_revoke and _can_auto_shadow_exit(link_record, ep_meta, rev_decision):
+    if verified_shadow_revoke and eff_live_mode:
+        result_out['live_revoke_emitted'] = True
+        result_out['shadow_exit_suppressed'] = True
+        result_out['exit_intent_only'] = bool(
+            isinstance(link_record, dict) and link_record.get('execution_allowed') is True
+        )
+    elif verified_shadow_revoke and _can_auto_shadow_exit(link_record, ep_meta, rev_decision):
         try:
             with _short_writer(d):
                 _resume_revoke_action(d, episode, frozen, rev_decision)
@@ -3385,6 +3409,189 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
             and link_record.get('execution_allowed') is True
         )
     return result_out
+
+
+def _is_live_production_mode(exec_status_path=None, *, now_ms=None) -> bool:
+    """Return True when production LIVE mainnet mode is configured via env or fresh coordinator public_status.json."""
+    import math
+    env_mode = os.environ.get('ASTRA_PLAYER_EXECUTION_MODE', '').strip().upper()
+    if env_mode in {'LIVE', 'MAINNET'}:
+        return True
+    if env_mode in {'SHADOW_ONLY', 'SHADOW', 'TESTNET', 'DRY_RUN'}:
+        return False
+    cand_path = exec_status_path or os.environ.get('ASTRA_EXEC_STATUS_PATH')
+    if not cand_path:
+        default_p = Path('/var/lib/xxproject/execution/public_status.json')
+        cand_path = default_p if default_p.is_file() else None
+    if not cand_path:
+        return False
+    p = Path(cand_path)
+    if not p.is_file():
+        return False
+    try:
+        payload = json.loads(p.read_text(encoding='utf-8'))
+    except (OSError, ValueError, TypeError):
+        return False
+    if not isinstance(payload, dict) or bool(payload.get('stale')):
+        return False
+    if 'generated_at_ms' in payload:
+        gen_ms = payload.get('generated_at_ms')
+        if isinstance(gen_ms, bool) or not isinstance(gen_ms, (int, float)) or not math.isfinite(float(gen_ms)):
+            return False
+        raw_limit = payload.get('stale_after_ms')
+        stale_limit = (
+            int(raw_limit)
+            if (isinstance(raw_limit, (int, float)) and not isinstance(raw_limit, bool) and int(raw_limit) > 0)
+            else 45_000
+        )
+        ref_now = int(now_ms) if now_ms is not None else int(time.time() * 1000)
+        age_ms = ref_now - int(gen_ms)
+        if age_ms > stale_limit or age_ms < -5_000:
+            return False
+    return str(payload.get('mode') or '').strip().upper() in {'LIVE', 'MAINNET'}
+
+
+def _resolve_eff_live_mode(live_mode, real_execution_context, *, exec_status_path=None, now_ms=None) -> bool:
+    if isinstance(live_mode, bool):
+        return live_mode
+    if isinstance(real_execution_context, dict):
+        ctx_mode = str(real_execution_context.get('mode') or '').strip().upper()
+        if ctx_mode in {'LIVE', 'MAINNET'}:
+            return True
+        if ctx_mode in {'TESTNET', 'DRY_RUN', 'SHADOW_ONLY', 'SHADOW'}:
+            return False
+    return _is_live_production_mode(exec_status_path, now_ms=now_ms)
+
+
+def archive_settled_live_executions(d, settled_ledger_path=None, *, exec_status_path=None, service=None):
+    """Idempotently archive settled LIVE execution episodes from settled_ledger.json into original P5 dossiers once only."""
+    cand = settled_ledger_path or os.environ.get('ASTRA_EXEC_SETTLED_LEDGER_PATH')
+    if not cand:
+        status_ref = exec_status_path or os.environ.get('ASTRA_EXEC_STATUS_PATH')
+        if status_ref:
+            cand = Path(status_ref).parent / 'settled_ledger.json'
+        else:
+            default_ledger = Path('/var/lib/xxproject/execution/settled_ledger.json')
+            cand = default_ledger if default_ledger.is_file() else None
+    if not cand:
+        return []
+    ledger_file = Path(cand)
+    if not ledger_file.is_file():
+        return []
+    try:
+        doc = json.loads(ledger_file.read_text(encoding='utf-8'))
+    except (OSError, ValueError, TypeError):
+        return []
+    if not isinstance(doc, dict) or doc.get('schema') != 'astra_exec_settled_ledger@1.0.0':
+        return []
+    episodes = doc.get('episodes')
+    if not isinstance(episodes, list):
+        return []
+
+    archived_rows = []
+    for item in episodes:
+        if not isinstance(item, dict):
+            continue
+        if (
+            str(item.get('mode') or '').strip().upper() not in {'LIVE', 'MAINNET'}
+            or item.get('cashflow_settled') is not True
+            or item.get('inventory_cleared') is not True
+            or int(item.get('trades_missing_tx_log_count') or 0) != 0
+        ):
+            continue
+        exec_ep_id_raw = str(item.get('episode_id') or '').strip()
+        dossier_id_raw = str(item.get('dossier_id') or '').strip()
+        hand_id_raw = str(item.get('hand_id') or '').strip()
+        if not (exec_ep_id_raw and dossier_id_raw and hand_id_raw):
+            continue
+        try:
+            exec_ep_id = dossier.key(exec_ep_id_raw)
+            dossier_id = dossier.key(dossier_id_raw)
+            hand_id = dossier.key(hand_id_raw)
+        except ValueError:
+            continue
+        dossier_dir = d.root / 'dossiers' / dossier_id
+        hand = dossier_dir / 'hands' / hand_id
+        if not hand.is_dir():
+            continue
+        link_rec = optional(hand / 'tracking' / 'link.json')
+        p5_ep_raw = item.get('p5_episode_id') or ((link_rec or {}).get('origin') or {}).get('dossier_episode_id')
+        if not p5_ep_raw:
+            continue
+        try:
+            p5_ep_id = dossier.key(str(p5_ep_raw))
+        except ValueError:
+            continue
+        episode = dossier_dir / 'episodes' / p5_ep_id
+        if not episode.is_dir():
+            continue
+        live_settle_path = hand / 'tracking' / 'live_settlement.json'
+        ev_id = f'live_archive_{exec_ep_id}'
+        ev_path = episode / 'events' / f'{ev_id}.json'
+        if live_settle_path.is_file() or ev_path.is_file():
+            continue
+
+        ledger_obj = item.get('ledger') if isinstance(item.get('ledger'), dict) else {}
+        settled_at_ms = item.get('updated_at_ms')
+        with _short_writer(d):
+            if live_settle_path.is_file() or ev_path.is_file():
+                continue
+            archived_at_ms = d.clock()
+            live_payload = dict(
+                schema='live_execution_archive@1',
+                exec_episode_id=exec_ep_id_raw,
+                dossier_id=dossier_id,
+                hand_id=hand_id,
+                p5_episode_id=p5_ep_id,
+                mode=item.get('mode'),
+                actual_exit_reason=item.get('actual_exit_reason'),
+                terminal_outcome=item.get('terminal_outcome'),
+                final_phase=item.get('phase'),
+                realized_pnl_btc=item.get('realized_pnl_btc'),
+                actual_fees_btc=item.get('actual_fees_btc'),
+                settlement_pnl_btc=item.get('settlement_pnl_btc'),
+                cashflow_btc=item.get('cashflow_btc'),
+                ep_filled_btc=item.get('ep_filled_btc'),
+                es_filled_btc=item.get('es_filled_btc'),
+                matched_qty_btc=item.get('matched_qty_btc'),
+                matched_net_credit_btc=item.get('matched_net_credit_btc'),
+                trades=ledger_obj.get('trades') if isinstance(ledger_obj.get('trades'), list) else [],
+                two_stage_settlement=ledger_obj.get('two_stage_settlement'),
+                settled_at_ms=settled_at_ms,
+                archived_at_ms=archived_at_ms,
+            )
+            dossier.write(live_settle_path, dossier.encode(live_payload), replace=False)
+            ev_body = dict(
+                exec_episode_id=exec_ep_id_raw,
+                actual_exit_reason=item.get('actual_exit_reason'),
+                terminal_outcome=item.get('terminal_outcome'),
+                realized_pnl_btc=item.get('realized_pnl_btc'),
+                actual_fees_btc=item.get('actual_fees_btc'),
+                settlement_pnl_btc=item.get('settlement_pnl_btc'),
+                cashflow_btc=item.get('cashflow_btc'),
+            )
+            obs_ts = settled_at_ms if (type(settled_at_ms) is int and settled_at_ms <= archived_at_ms) else archived_at_ms
+            d.event(episode, ev_id, 'LIVE_EXECUTION_ARCHIVED', ev_body, observed=obs_ts, available=archived_at_ms)
+            exp_doc = optional(hand / 'expected.json')
+            if isinstance(exp_doc, dict) and type(exp_doc.get('expiry_ms')) is int:
+                d.summary(exp_doc['expiry_ms'])
+
+        if service is not None:
+            try:
+                service('stop', {'dossier_id': dossier_id, 'hand_id': hand_id})
+            except Exception:
+                pass
+        archived_rows.append(dict(
+            state='LIVE_EXECUTION_ARCHIVED',
+            dossier_id=dossier_id,
+            hand_id=hand_id,
+            p5_episode_id=p5_ep_id,
+            exec_episode_id=exec_ep_id_raw,
+            actual_exit_reason=item.get('actual_exit_reason'),
+            terminal_outcome=item.get('terminal_outcome'),
+            realized_pnl_btc=item.get('realized_pnl_btc'),
+        ))
+    return archived_rows
 
 
 def _resolve_live_execution_context_for_hand(exec_status_path, hand_name, now_ms=None):
@@ -3476,15 +3683,27 @@ def _resolve_live_execution_context_for_hand(exec_status_path, hand_name, now_ms
 
 def sync(d, hand, service, *, index_path=None, check_due=False, archive_root=None,
          run_review=False, llm_config=None, debounce_ms=review.DEFAULT_DEBOUNCE_MS, cooldown_ms=review.DEFAULT_COOLDOWN_MS,
-         soft_budget=2, real_execution_context=None, live_budget_path=None):
+         soft_budget=2, real_execution_context=None, live_budget_path=None, live_mode=None):
     """Copy the native tracker evidence; optionally run due fixed-clock checks and event-triggered hold reviews."""
     root = hand / 'tracking'
     link_record = load(root / 'link.json')
     episode = hand.parent.parent / 'episodes' / link_record['origin']['dossier_episode_id']
     episode_meta = optional(episode / 'episode.json')
     frozen = load(episode / 'condition.json')
+    eff_live_mode = _resolve_eff_live_mode(live_mode, real_execution_context, now_ms=d.clock())
     prior_reviews, _last_review = _load_prior_reviews_and_context(episode)
     verified_prior_revoke = next((r for r in reversed(prior_reviews) if _is_verified_revoke(r)), None)
+    if verified_prior_revoke is not None and eff_live_mode:
+        return dict(
+            state='LIVE_REVOKED_EXITING',
+            checks=[],
+            hold_review={
+                'action': 'ALREADY_REVOKED',
+                'review_id': verified_prior_revoke['review_id'],
+                'live_mode': True,
+                'shadow_exit_suppressed': True,
+            },
+        )
     if verified_prior_revoke is not None and isinstance(link_record, dict) and link_record.get('execution_allowed') is False:
         with _short_writer(d):
             _resume_revoke_action(d, episode, frozen, verified_prior_revoke)
@@ -3595,7 +3814,7 @@ def sync(d, hand, service, *, index_path=None, check_due=False, archive_root=Non
                 shadow_exited=True,
             )
         return out
-    terminal = optional(root / 'terminal.json')
+    terminal = None if eff_live_mode else optional(root / 'terminal.json')
     if terminal is not None:
         meta, _ = terminal_trajectory(hand)
         if meta['settlement_state'] == 'settled':
@@ -3623,12 +3842,14 @@ def sync(d, hand, service, *, index_path=None, check_due=False, archive_root=Non
     archive_id = dossier.identity('track', body)
     at = d.clock()
     archived = ep['status'] in {'stopped', 'expired'}
-    settlement_state = (settlement or {}).get('status', 'pending')
+    settlement_state = 'deferred_to_live_execution' if (eff_live_mode and archived) else (
+        'pending' if eff_live_mode else (settlement or {}).get('status', 'pending')
+    )
     ep_index = index_path
     if ep_index is None and check_due and terminal is None:
         ep_index = _merge_index_points(archive_root, ep['contract']['expiry_ms'], at)
     with _short_writer(d):
-        if archived and (terminal is None or settlement_state == 'settled'):
+        if (not eff_live_mode) and archived and (terminal is None or settlement_state == 'settled'):
             data = dossier.encode(body)
             seal = dict(export_id=archive_id, tracker_episode_id=ep['episode_id'],
                         t0_point_id=ep['t0_baseline_point_id'], t0_sha256=link_record['t0_sha256'],
@@ -3642,15 +3863,16 @@ def sync(d, hand, service, *, index_path=None, check_due=False, archive_root=Non
         observations = dict(tracker_episode_id=ep['episode_id'], tracker_status=ep['status'],
                             t0=link_record['t0']['point_id'], last_point=last, gaps=ep['gap_count'],
                             gap_storage_truncated=ep['gap_storage_truncated'], last_gap=ep['last_gap'],
-                            complete_native_series=completed, settlement=settlement,
-                            export_id=archive_id if archived else None, meaning='TRACKER_OBSERVATION')
+                            complete_native_series=completed, settlement=(None if eff_live_mode else settlement),
+                            export_id=(None if eff_live_mode else (archive_id if archived else None)),
+                            meaning='TRACKER_OBSERVATION')
         episode = hand.parent.parent / 'episodes' / link_record['origin']['dossier_episode_id']
         event_id = dossier.identity('observation', observations)
         previous = optional(episode / 'events' / (event_id + '.json'))
         event = previous or d.event(episode, event_id, 'OBSERVATION', observations,
             observed=max((t for t in (ep['latest_recorded_at_ms'], ep['stopped_at_ms'],
                                       (ep['last_gap'] or {}).get('recorded_at_ms'),
-                                      (settlement or {}).get('settled_at_ms')) if t is not None), default=None),
+                                      (None if eff_live_mode else (settlement or {}).get('settled_at_ms'))) if t is not None), default=None),
             available=at)
         checks, check_error = (None, None) if terminal else _run_due_checks(
             d, episode, at, index_path=ep_index, check_due=check_due, archive_root=archive_root,
@@ -3661,8 +3883,8 @@ def sync(d, hand, service, *, index_path=None, check_due=False, archive_root=Non
             d, hand, exported, archive_root=archive_root, index_path=ep_index,
             service=service, llm_config=llm_config, debounce_ms=debounce_ms, cooldown_ms=cooldown_ms,
             soft_budget=soft_budget, real_execution_context=real_execution_context,
-            live_budget_path=live_budget_path)
-    if archived and (settlement_state == 'settled' or (terminal is None and settlement_state == 'delivery_price_unavailable')):
+            live_budget_path=live_budget_path, live_mode=eff_live_mode)
+    if (not eff_live_mode) and archived and (settlement_state == 'settled' or (terminal is None and settlement_state == 'delivery_price_unavailable')):
         with _short_writer(d):
             current = optional(root / 'terminal.json')
             if current is None or (settlement_state == 'settled' and terminal_trajectory(hand)[0]['settlement_state'] != 'settled'):
@@ -5173,6 +5395,22 @@ def _event_projection(ev):
             revalidated_at_ms=body.get('revalidated_at_ms'),
             summary=f"入场有效性复核通过 · {body.get('short_instrument')}/{body.get('long_instrument')}",
         )
+    elif kind == 'LIVE_EXECUTION_ARCHIVED':
+        reason = body.get('actual_exit_reason') or body.get('terminal_outcome') or 'SETTLED'
+        pnl = body.get('realized_pnl_btc')
+        summary = f"实盘执行归档 · {reason}"
+        if pnl is not None:
+            summary += f" · 已实现盈亏 {pnl} BTC"
+        item.update(
+            exec_episode_id=body.get('exec_episode_id'),
+            actual_exit_reason=body.get('actual_exit_reason'),
+            terminal_outcome=body.get('terminal_outcome'),
+            realized_pnl_btc=pnl,
+            actual_fees_btc=body.get('actual_fees_btc'),
+            settlement_pnl_btc=body.get('settlement_pnl_btc'),
+            cashflow_btc=body.get('cashflow_btc'),
+            summary=summary,
+        )
     return item
 
 
@@ -5561,6 +5799,8 @@ def episode_management_summary(root, dossier_id, hand_id, dossier_episode_id=Non
             if latest.get('reasoning_effort') is not None:
                 latest_view['reasoning_effort'] = latest.get('reasoning_effort')
             out['latest_review'] = latest_view
+    live_arch = optional(hand / 'tracking' / 'live_settlement.json')
+    out['live_execution_archive'] = live_arch if isinstance(live_arch, dict) else None
     return out
 
 
@@ -7322,9 +7562,13 @@ def sync_open(
         )
         eff_cfg = {**eff_cfg, 'service_deadline_mono': service_deadline_mono}
 
+    # Phase 0: Idempotently archive settled LIVE execution episodes from settled_ledger.json.
+    live_mode = _is_live_production_mode(exec_status_path, now_ms=d.clock())
+    archived_live = archive_settled_live_executions(d, exec_status_path=exec_status_path, service=service)
+
     # Phase 1: Receipt-only initial reconciliation (0 LLM HTTP; promotes persisted replies/verdicts to locks).
     phase1_rows = recover_initial(d, service, allow_post_window_retry=False)
-    out = []
+    out = list(archived_live)
 
     # Phase 2: Pending native lock handoffs (0 LLM HTTP).
     for request_file in sorted((d.root / 'dossiers').glob('*/hands/hand_*/tracking/request.json')):
@@ -7358,6 +7602,8 @@ def sync_open(
     ):
         hand = link_file.parent.parent
         try:
+            if (link_file.parent / 'live_settlement.json').is_file():
+                continue
             terminal = optional(link_file.parent / 'terminal.json')
             if terminal:
                 meta = load(link_file.parent / 'exports' / dossier.key(terminal['export_id']) / 'manifest.json')
@@ -7371,6 +7617,45 @@ def sync_open(
                     and sx.get('tracker_stopped') is True
                     and d.clock() < load(hand / 'expected.json')['expiry_ms'] + 2 * dossier.MINUTE):
                 continue
+            if live_mode and live_ctx is None:
+                link_doc = optional(link_file) or {}
+                dec_doc = optional(hand / 'decision.json') or {}
+                exp_doc = optional(hand / 'expected.json') or {}
+                dec_ts = dec_doc.get('decided_at_ms')
+                link_ts = link_doc.get('recorded_at_ms')
+                anchor_ts = max(
+                    (t for t in (dec_ts, link_ts) if type(t) is int),
+                    default=None,
+                )
+                expiry_ms = exp_doc.get('expiry_ms')
+                ep_id = (link_doc.get('origin') or {}).get('dossier_episode_id')
+                ep_dir = None
+                if ep_id:
+                    try:
+                        ep_dir = hand.parent.parent / 'episodes' / dossier.key(ep_id)
+                    except ValueError:
+                        ep_dir = None
+                has_shadow_exited = bool(
+                    terminal is not None
+                    or isinstance(sx, dict)
+                    or (
+                        ep_dir is not None
+                        and (ep_dir / 'events').is_dir()
+                        and any(
+                            (optional(p) or {}).get('kind') == 'SHADOW_EXITED'
+                            for p in (ep_dir / 'events').glob('*.json')
+                        )
+                    )
+                )
+                in_fresh_window = (
+                    anchor_ts is not None
+                    and type(expiry_ms) is int
+                    and (d.clock() - anchor_ts) <= 210_000
+                    and d.clock() < expiry_ms
+                    and not has_shadow_exited
+                )
+                if not in_fresh_window:
+                    continue
             out.append(sync(
                 d,
                 hand,
@@ -7381,6 +7666,7 @@ def sync_open(
                 llm_config=eff_cfg,
                 real_execution_context=live_ctx,
                 live_budget_path=live_budget_path,
+                live_mode=live_mode,
             ))
             with _short_writer(d):
                 d.summary(load(hand / 'expected.json')['expiry_ms'])
@@ -7564,7 +7850,8 @@ def main(argv=None):
                                  archive_root=args.archive, run_review=args.review,
                                  real_execution_context=_resolve_live_execution_context_for_hand(
                                      args.exec_status_path, hand.name, now_ms=d.clock()),
-                                 live_budget_path=args.live_budget_path))
+                                 live_budget_path=args.live_budget_path,
+                                 live_mode=_is_live_production_mode(args.exec_status_path, now_ms=d.clock())))
                 with _short_writer(d):
                     d.summary(load(hand / 'expected.json')['expiry_ms'])
         print(dossier.encode(out).decode('utf-8'), end='')

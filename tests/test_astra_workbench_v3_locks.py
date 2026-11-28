@@ -548,3 +548,178 @@ def test_shadow_exit_lock_detail_three_tiers_counterfactual_and_no_relock():
     }
     out_w_ind = render_tier(sx_worker_ind)
     assert "短腿标记价 0.0081 BTC，保护腿标记价 0.0019 BTC" in out_w_ind["results"][0]
+
+
+def test_live_tracking_filters_counts_list_and_detail_states():
+    app_src = (ROOT / "deploy" / "astra_workbench_v3" / "app.js").read_text(encoding="utf-8")
+    assert "暂无实盘记录" in app_src and "liveTrackingEpisodes" in app_src
+
+    mixed = [
+        # 1. Pure shadow (no live_execution) -> excluded
+        {"episode_id": "lce_shadow", "status": "active", "created_at_ms": T0 + 100, "contract": {"side": "put", "short_strike_usd": 95000, "long_strike_usd": 93000}},
+        # 2. LIVE 0-fill aborted -> excluded
+        {"episode_id": "lce_0fill", "status": "stopped", "created_at_ms": T0 + 200, "contract": {"side": "put", "short_strike_usd": 95000, "long_strike_usd": 93000},
+         "live_execution": {"exec_episode_id": "ep_0f", "mode": "LIVE", "ep_filled_btc": 0, "es_filled_btc": 0, "matched_qty_btc": 0, "has_real_fill": False, "cashflow_settled": True}},
+        # 3. TESTNET filled -> excluded (only LIVE/MAINNET)
+        {"episode_id": "lce_tn", "status": "active", "created_at_ms": T0 + 300, "contract": {"side": "put", "short_strike_usd": 95000, "long_strike_usd": 93000},
+         "live_execution": {"exec_episode_id": "ep_tn", "mode": "TESTNET", "ep_filled_btc": 0.1, "es_filled_btc": 0.1, "matched_qty_btc": 0.1, "cashflow_settled": False}},
+        # 4-10: 7 MAINNET/LIVE filled episodes (1 active, 6 settled)
+        *[
+            {
+                "episode_id": f"lce_live_{i}",
+                "status": "expired" if i < 6 else "active",
+                "created_at_ms": T0 + 1000 + i * 100,
+                "contract": {"side": "put", "short_strike_usd": 95000, "long_strike_usd": 93000, "expiry_ms": T0 + 86_400_000},
+                "ai_shadow": {"dossier_id": "Deribit_BTC_20261126T080000Z", "hand_id": f"hand_{i:024x}", "model": "deepseek-v4-pro"},
+                "ai_dossier_management": {"latest_verdict": "REVOKE" if i == 5 else "HOLD", "exit_terminal": i == 5, "exit_state": "SHADOW_EXITED" if i == 5 else None},
+                "live_execution": {
+                    "exec_episode_id": f"ep_live_{i}",
+                    "mode": "LIVE" if i % 2 == 0 else "MAINNET",
+                    "phase": "CASHFLOW_SETTLED" if i < 6 else "TP_MANAGED",
+                    "cashflow_settled": i < 6,
+                    "ep_filled_btc": 0.1,
+                    "es_filled_btc": 0.1,
+                    "matched_qty_btc": 0.1,
+                    "realized_pnl_btc": 0.00018 if i < 6 else 0.0,
+                    "unrealized_mark_pnl_btc": -0.00002 if i == 6 else 0.0,
+                    "unrealized_executable_pnl_btc": -0.00004 if i == 6 else 0.0,
+                    "actual_exit_reason": "TP" if i < 5 else ("EXPIRY_SETTLED" if i == 5 else None),
+                    "terminal_outcome": "EXPIRY_SETTLED" if i == 5 else ("EARLY_FLAT_SETTLED" if i < 5 else None),
+                    "valuation": {"preferred_basis": "MARK", "stale": False, "valuation_asof_ms": T0 + 2000},
+                },
+                "outcome": {
+                    "verdict": "profit" if i < 6 else "loss",
+                    "basis": "live_realized" if i < 6 else "live_unrealized_mark",
+                    "pnl_btc": 0.00018 if i < 6 else -0.00002,
+                },
+            }
+            for i in range(7)
+        ],
+    ]
+    out = run(
+        """
+        const filtered = L.liveTrackingEpisodes(p.mixed);
+        const activeCount = filtered.filter(L.isLiveEpisodeActive).length;
+        const vis5 = L.visibleLocks(filtered, { showAll: false });
+        const visAll = L.visibleLocks(filtered, { showAll: true });
+        const tbl = L.lockList(filtered, { selected: null, onOpen: () => {}, renderDetail: () => document.createElement('div') });
+        const rows = walk(tbl).filter((x) => x.tagName === 'tr' && (x.className || '').includes('lock-row'));
+        return {
+          filteredIds: filtered.map((e) => e.episode_id),
+          activeCount,
+          vis5Ids: vis5.rows.map((e) => e.episode_id),
+          vis5Hidden: vis5.hidden,
+          visAllCount: visAll.rows.length,
+          tableText: tbl.textContent,
+          rowTexts: rows.map((r) => ({ id: r.attrs.id, state: r.childNodes[2].textContent, outcome: r.childNodes[3].textContent })),
+        };
+        """,
+        {"mixed": mixed},
+    )
+    assert len(out["filteredIds"]) == 7
+    assert "lce_shadow" not in out["filteredIds"] and "lce_0fill" not in out["filteredIds"] and "lce_tn" not in out["filteredIds"]
+    assert out["activeCount"] == 1
+    assert len(out["vis5Ids"]) == 5 and out["vis5Hidden"] == 2 and out["visAllCount"] == 7
+    assert "影子已退出" not in out["tableText"] and "影子退出" not in out["tableText"]
+    by_id = {r["id"]: r for r in out["rowTexts"]}
+    assert "持仓 · 止盈托管" in by_id["lock-lce_live_6"]["state"]
+    assert "−0.00002 BTC" in by_id["lock-lce_live_6"]["outcome"] and "浮动·标记" in by_id["lock-lce_live_6"]["outcome"]
+    assert "已结清 · 到期" in by_id["lock-lce_live_5"]["state"]
+    assert "+0.00018 BTC" in by_id["lock-lce_live_5"]["outcome"] and "已实现" in by_id["lock-lce_live_5"]["outcome"]
+    assert "已结清 · 止盈" in by_id["lock-lce_live_4"]["state"]
+
+    # Detail states: (a) Active TP with real_pnl_aligned series + scaled payoff, (b) EP-only partial fill, (c) Missing/stale valuation, (d) Synthesized exec_* settled
+    live_tp_detail = {
+        "episode": mixed[-1],
+        "fixed_contract": {"side": "put", "short_strike_usd": 95000, "long_strike_usd": 93000, "width_usd": 2000, "quantity_btc": 0.1, "expiry_ms": T0 + 86_400_000},
+        "baseline": {"asof_ms": T0}, "latest": {"asof_ms": T0 + 120_000},
+        "overview": {"remaining_to_expiry_ms": 3_600_000, "reference_result": {}},
+        "rows": [{"key": "liability.short_distance", "t0": {"value": 2.5}, "t1": {"value": 2.1}}],
+        "process": {"observed_count": 2, "gaps": []},
+        "live_execution": {
+            **mixed[-1]["live_execution"],
+            "short_pos_btc": "-0.1", "prot_pos_btc": "0.1",
+            "matched_net_credit_btc": 0.00025, "actual_fees_btc": 0.00004, "entry_spot_usd": 97000,
+            "tp": {"substate": "TP_ACTIVE", "active_limit_price_btc": "0.00004"},
+            "valuation": {"preferred_basis": "MARK", "stale": False, "valuation_asof_ms": T0 + 120_000, "spot_usd": 97500},
+        },
+    }
+    live_series = {
+        "real_pnl_aligned": True,
+        "points": [
+            {"asof_ms": T0 + 60_000, "spot_usd": 97000, "short_distance_pct": 2.1, "float_pnl_btc": -0.00001, "max_profit_btc": 0.00025},
+            {"asof_ms": T0 + 120_000, "spot_usd": 97500, "short_distance_pct": 2.6, "float_pnl_btc": -0.00002, "max_profit_btc": 0.00025},
+        ],
+    }
+    det_tp = run(
+        "const v = L.lockDetail(p.d, { session: true, series: p.s, onStop: () => {}, onRelock: () => {} });"
+        "return { secs: sections(v), text: v.textContent, btns: walk(v).filter((x) => x.tagName === 'BUTTON').map((x) => x.textContent), payoff: walk(v).find((x) => (x.className || '').includes('payoff'))?.textContent };",
+        {"d": live_tp_detail, "s": live_series},
+    )
+    assert "实盘主网成交" in det_tp["text"] and "实际成交未发生" not in det_tp["text"]
+    assert "影子已退出" not in det_tp["text"] and "反事实对照" not in det_tp["text"]
+    assert "浮动盈亏（标记价）：−0.00002 BTC" in det_tp["text"]
+    assert "浮动盈亏（可执行盘口，含预估平仓费）：−0.00004 BTC" in det_tp["text"]
+    assert "实盘入场以来浮动盈亏" in det_tp["text"]
+    assert "停止追踪" not in det_tp["btns"] and "以最近一点重新追踪" not in det_tp["btns"]
+    # Scaled payoff at long strike (0.1 BTC instead of 1 BTC): ~0.0019 BTC loss, NOT 0.021 BTC!
+    assert "0.0019 BTC" in det_tp["payoff"]
+
+    # EP-only partial fill
+    ep_only = json.loads(json.dumps(live_tp_detail))
+    ep_only["live_execution"].update({"phase": "ENTRY", "es_filled_btc": 0, "matched_qty_btc": 0, "short_pos_btc": "0", "matched_net_credit_btc": 0})
+    det_ep = run("return L.lockDetail(p.d, { session: true, series: null }).textContent;", {"d": ep_only})
+    assert "保护腿 0.1 / 短腿 0 BTC" in det_ep and "保护腿部分成交，尚未形成卖方价差" in det_ep
+
+    # Stale & missing valuation
+    stale_det = json.loads(json.dumps(live_tp_detail))
+    stale_det["live_execution"]["valuation"]["stale"] = True
+    det_stale = run("return L.lockDetail(p.d, { session: true, series: null }).textContent;", {"d": stale_det})
+    assert "实时估值滞后" in det_stale
+
+    miss_det = json.loads(json.dumps(live_tp_detail))
+    miss_det["live_execution"].update({"unrealized_mark_pnl_btc": None, "unrealized_executable_pnl_btc": None})
+    miss_det["live_execution"]["valuation"] = {"stale": False, "missing_reasons": ["short_book_missing"]}
+    det_miss = run("return L.lockDetail(p.d, { session: true, series: null }).textContent;", {"d": miss_det})
+    assert "实时估值缺失（short_book_missing）" in det_miss
+
+    # Synthesized exec_* settled episode (no snapshot rows, empty points)
+    synth = {
+        "synthesized": True,
+        "episode": {**mixed[8], "episode_id": "exec_ep_live_5", "synthesized": True},
+        "fixed_contract": {"side": "put", "short_strike_usd": 95000, "long_strike_usd": 93000, "width_usd": 2000, "quantity_btc": 0.1, "expiry_ms": T0 + 86_400_000},
+        "baseline": {"asof_ms": T0}, "latest": {"asof_ms": T0 + 2000},
+        "overview": {"remaining_to_expiry_ms": 0, "reference_result": {}, "path_now": None},
+        "rows": [], "process": {"observed_count": 0, "gaps": []},
+        "live_execution": {**mixed[8]["live_execution"], "actual_fees_btc": 0.00004, "settlement_pnl_btc": 0.00022, "cashflow_btc": 0.00018, "updated_at_ms": T0 + 5000},
+        "trades": [{"trade_id": "t1"}],
+        "two_stage_settlement": {"crosscheck": {"settlement_price_usd": 96200}},
+    }
+    det_synth = run("return L.lockDetail(p.d, { session: true, series: { points: [], thesis_ledger: { status: 'NO_SAMPLES' } } }).textContent;", {"d": synth})
+    assert "已实现盈亏" in det_synth and "+0.00018 BTC" in det_synth and "交割价 96,200 USD" in det_synth
+    assert "之后的变化（明细）" not in det_synth and "undefined" not in det_synth
+
+    # Coordinator settled exit reasons must map cleanly in list state
+    settled_rows = [
+        {"episode_id": "exec_tp", "contract": mixed[8]["contract"], "status": "expired", "live_execution": {
+            "exec_episode_id": "ep_tp", "mode": "LIVE", "ep_filled_btc": 0.1, "es_filled_btc": 0.1,
+            "cashflow_settled": True, "actual_exit_reason": "TP_FILLED_EARLY_EXIT",
+            "terminal_outcome": "EARLY_FLAT_SETTLED", "realized_pnl_btc": 0.0002,
+        }},
+        {"episode_id": "exec_rv", "contract": mixed[8]["contract"], "status": "expired", "live_execution": {
+            "exec_episode_id": "ep_rv", "mode": "LIVE", "ep_filled_btc": 0.1, "es_filled_btc": 0.1,
+            "cashflow_settled": True, "actual_exit_reason": "AI_REVOKE_EXIT",
+            "terminal_outcome": "EARLY_FLAT_SETTLED", "realized_pnl_btc": -0.0001,
+        }},
+        {"episode_id": "exec_exp", "contract": mixed[8]["contract"], "status": "expired", "live_execution": {
+            "exec_episode_id": "ep_exp", "mode": "LIVE", "ep_filled_btc": 0.1, "es_filled_btc": 0.1,
+            "cashflow_settled": True, "actual_exit_reason": "NATURAL_EXPIRY_SETTLED",
+            "terminal_outcome": "EXPIRY_SETTLED", "realized_pnl_btc": 0.00025,
+        }},
+    ]
+    tbl_settled = run(
+        "return L.lockList(p.rows, { renderDetail: () => document.createElement('div') }).textContent;",
+        {"rows": settled_rows},
+    )
+    assert "已结清 · 止盈" in tbl_settled and "已结清 · 提前平仓" not in tbl_settled
+    assert "已结清 · REVOKE" in tbl_settled and "已结清 · 到期" in tbl_settled

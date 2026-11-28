@@ -1052,6 +1052,14 @@ a.dp-jump:hover, a.dp-jump:focus-visible { border-color: var(--depth); color: va
 .exec-cmds { margin-top: 6px; }
 .exec-cmds table th, .exec-cmds table td { white-space: nowrap; font-size: 13px; }
 
+.exec-unfilled { border-top: 1px solid var(--rule-2); padding-top: 10px; display: grid; gap: 8px; }
+.exec-unfilled h4 { margin: 0; font-size: 13px; font-weight: 600; color: var(--ink-2); }
+.exec-unfilled-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.exec-unfilled-item { padding: 8px 12px; border: 1px solid var(--rule-2); border-radius: 8px; background: var(--paper-2); display: grid; gap: 4px; }
+.exec-unfilled-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; font-size: 13px; }
+.exec-unfilled-head .exec-link { margin-left: auto; }
+.exec-unfilled-item p { margin: 0; line-height: 1.5; }
+
 .exec-more { border-top: 1px solid var(--rule-2); padding-top: 8px; font-size: 13px; }
 .exec-more summary { cursor: pointer; color: var(--ink-2); }
 .exec-more-body { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.8fr); gap: 12px 18px; margin-top: 10px; }

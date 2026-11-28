@@ -702,6 +702,9 @@ export function renderPlayerAudit(box, player, { available = true, onSelect, onB
     trackCard.append(h("div", { class: "pa-jump-row" },
       h("a", { href: `#lock-${d.tracker_episode_id}`, class: "dp-jump",
         onclick: (e) => { e.preventDefault(); onTracker(d.tracker_episode_id); } }, "查看同一责任的锁定追踪详情 →")));
+    if (d.archive || d.tracker_status === "expired" || d.tracker_status === "stopped") {
+      trackCard.append(para("若该局为历史纯影子记录（未在主网成交），实盘「锁定追踪」列表已将其排除，完整证据保留在本卷宗。", "muted small"));
+    }
   }
   if (d.archive) {
     trackCard.append(h("div", { class: "pa-jump-row" },

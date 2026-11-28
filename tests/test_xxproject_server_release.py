@@ -942,10 +942,14 @@ def test_active_episode_hotfix_gate_fail_closed_and_receipt(tmp_path: Path, monk
     health_payload: dict[str, object] = {
         "ok": True,
         "mode": "LIVE",
+        "health": "OK",
+        "writes_enabled": True,
+        "stale": False,
         "safe_for_deploy": False,
         "open_positions_count": 1,
         "open_orders_count": 0,
         "active_or_unknown_commands_count": 0,
+        "open_or_unknown_commands": [],
         "active_unsettled_episode": "ep_hf_1",
     }
 
@@ -1017,10 +1021,19 @@ def test_active_episode_hotfix_gate_fail_closed_and_receipt(tmp_path: Path, monk
                 allow_active_episode_hotfix=True, exec_control_url=url, exec_control_token_file=tok_path,
             )
 
-        # 4) Once SQLite has 0 in-flight commands and counts are 0, allow_active_episode_hotfix=True succeeds and records override
+        # 4) When tp_open_count == 0, non-OK health / writes_disabled / stale MUST still fail closed!
         st3 = exec_store_mod.ExecutionStore(db_path)
         st3.update_command_state("ep_hf_1:cmd_0001_TP", status=ec.CommandStatus.EXPIRED_UNFILLED, now_ms=1_795_888_805_000)
         st3.close()
+        health_payload["writes_enabled"] = False
+        with pytest.raises(RuntimeError, match="active_live_exposure_or_commands"):
+            deployer.cmd_install(
+                pkg, prefix, apply_units=False, no_systemd=True, allow_dirty_release=True,
+                allow_active_episode_hotfix=True, exec_control_url=url, exec_control_token_file=tok_path,
+            )
+        health_payload["writes_enabled"] = True
+
+        # 5) Once SQLite has 0 in-flight commands, counts are 0, and health/writes_enabled OK, allow_active_episode_hotfix=True succeeds and records override
         monkeypatch.setattr(deployer, "_validate_execution_os_isolation", lambda _p: None)
         monkeypatch.setattr(deployer, "_migrate_exec_shared_permissions", lambda _p: None)
         rc_cli = deployer.main([
@@ -1039,5 +1052,235 @@ def test_active_episode_hotfix_gate_fail_closed_and_receipt(tmp_path: Path, monk
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_allow_active_episode_hotfix_allows_calm_resting_tp_and_blocks_non_tp_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    builder = _load_script("xxproject_build_tp", BUILD_SCRIPT)
+    deployer = _load_script("xxproject_deploy_tp", DEPLOY_SCRIPT)
+    pkg = tmp_path / "pkg_tp.tar.gz"
+    builder.build_release(ROOT, pkg, source_commit="4444444444444444444444444444444444444444", allow_dirty=True)
+
+    sys.path.insert(0, str(ROOT / "tools"))
+    import astra_exec_contracts_v1 as ec
+    import astra_exec_store_v1 as exec_store_mod
+
+    prefix = tmp_path / "root_tp"
+    tok_path = prefix / "etc" / "signal-audit" / "exec-control.token"
+    tok_path.parent.mkdir(parents=True, exist_ok=True)
+    tok_path.write_text("tp-hotfix-tok\n", encoding="utf-8")
+    db_path = prefix / "var" / "lib" / "xxproject" / "execution" / "exec_store.sqlite"
+    pub_status_path = prefix / "var" / "lib" / "xxproject" / "execution" / "public_status.json"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    st = exec_store_mod.ExecutionStore(db_path)
+    st.create_episode(
+        ec.EpisodeState(
+            episode_id="ep_tp_1",
+            env="live",
+            subaccount_id="280095",
+            dossier_id="Deribit_BTC_20261129T080000Z",
+            hand_id="hand_tp_1",
+            p5_episode_id="episode_tp_1",
+            side="put",
+            short_instrument="BTC-29NOV26-59000-P",
+            long_instrument="BTC-29NOV26-57000-P",
+            short_strike_usd=ec.D("59000"),
+            long_strike_usd=ec.D("57000"),
+            expiry_ms=1_796_000_000_000,
+            contract_hash="abc",
+            phase=ec.LifecyclePhase.TP_MANAGED,
+            created_at_ms=1_795_888_000_000,
+        )
+    )
+    st.create_command_intent(
+        ec.ExecCommand(
+            cmd_id="ep_tp_1:cmd_0001_TP",
+            episode_id="ep_tp_1",
+            purpose="TP",
+            label="ax1:live:ep_tp_1:TP:0001",
+            instrument_name="BTC-29NOV26-59000-P",
+            direction="buy",
+            amount=ec.D("0.1"),
+            limit_price=ec.D("0.0005"),
+            time_in_force="GTC",
+            reduce_only=True,
+            post_only=True,
+            reject_post_only=False,
+            valid_until_ms=1_795_889_000_000,
+            created_at_ms=1_795_888_800_000,
+            status=ec.CommandStatus.OPEN,
+        ),
+        now_ms=1_795_888_800_000,
+    )
+    st.close()
+
+    pub_status_path.write_text(json.dumps({
+        "mode": "LIVE",
+        "health": "OK",
+        "writes_enabled": True,
+        "stale": False,
+        "active_episode": {
+            "episode_id": "ep_tp_1",
+            "phase": "TP_MANAGED",
+            "open_or_unknown_commands": [
+                {"cmd_id": "ep_tp_1:cmd_0001_TP", "purpose": "TP", "status": "OPEN"}
+            ],
+        },
+    }), encoding="utf-8")
+
+    health_payload: dict[str, object] = {
+        "ok": True,
+        "mode": "LIVE",
+        "safe_for_deploy": False,
+        "open_positions_count": 2,
+        "open_orders_count": 1,
+        "active_or_unknown_commands_count": 1,
+        "active_unsettled_episode": "ep_tp_1",
+    }
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            raw = json.dumps(health_payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    srv = HTTPServer(("127.0.0.1", 0), _Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        monkeypatch.setattr(deployer, "_validate_execution_os_isolation", lambda _p: None)
+        monkeypatch.setattr(deployer, "_migrate_exec_shared_permissions", lambda _p: None)
+        receipt = deployer.cmd_install(
+            pkg, prefix, apply_units=False, no_systemd=True, allow_dirty_release=True,
+            allow_active_episode_hotfix=True, exec_control_url=url, exec_control_token_file=tok_path,
+        )
+        assert receipt["active_episode_hotfix_override"] is True
+        assert receipt["tp_open_orders_count"] == 1
+
+        # Non-TP OPEN command (e.g. EP) MUST still fail closed!
+        st2 = exec_store_mod.ExecutionStore(db_path)
+        st2.create_command_intent(
+            ec.ExecCommand(
+                cmd_id="ep_tp_1:cmd_0002_EP",
+                episode_id="ep_tp_1",
+                purpose="EP",
+                label="ax1:live:ep_tp_1:EP:0002",
+                instrument_name="BTC-29NOV26-57000-P",
+                direction="buy",
+                amount=ec.D("0.1"),
+                limit_price=ec.D("0.0005"),
+                time_in_force="IOC",
+                reduce_only=False,
+                post_only=False,
+                reject_post_only=False,
+                valid_until_ms=1_795_889_000_000,
+                created_at_ms=1_795_888_900_000,
+                status=ec.CommandStatus.OPEN,
+            ),
+            now_ms=1_795_888_900_000,
+        )
+        st2.close()
+        health_payload["open_orders_count"] = 2
+        health_payload["active_or_unknown_commands_count"] = 2
+        with pytest.raises(RuntimeError, match="active_live_exposure_or_commands"):
+            deployer.cmd_install(
+                pkg, prefix, apply_units=False, no_systemd=True, allow_dirty_release=True,
+                allow_active_episode_hotfix=True, exec_control_url=url, exec_control_token_file=tok_path,
+            )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_health_live_mode_and_deploy_timers_for_astra_player_settle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tools import xxproject_server_health_v1 as health_v1
+
+    deployer = _load_script("xxproject_deploy_timer", DEPLOY_SCRIPT)
+
+    class _FakeCompleted:
+        def __init__(self, stdout: str, returncode: int = 0) -> None:
+            self.stdout = stdout
+            self.returncode = returncode
+
+    settle_status = ["active"]
+
+    def _fake_health_run(cmd, **_kw):
+        if cmd[:2] == ["systemctl", "is-active"]:
+            unit = cmd[2]
+            if unit == "astra-player-settle.timer":
+                return _FakeCompleted(f"{settle_status[0]}\n")
+            return _FakeCompleted("active\n")
+        if cmd[:2] == ["systemctl", "show"]:
+            return _FakeCompleted("12345\n")
+        return _FakeCompleted("")
+
+    monkeypatch.setattr(health_v1.os, "name", "posix")
+    monkeypatch.setattr(health_v1.subprocess, "run", _fake_health_run)
+    # Fail when astra-player-settle.timer is active in LIVE mode
+    res_bad = health_v1._check_systemd_units(None, include_execution=True, expected_exec_mode="LIVE")
+    assert res_bad["ok"] is False
+    assert "shadow_timer_still_active:astra-player-settle.timer" in res_bad["failures"]
+
+    # Pass when astra-player-settle.timer is inactive in LIVE mode
+    settle_status[0] = "inactive"
+    res_ok = health_v1._check_systemd_units(None, include_execution=True, expected_exec_mode="LIVE")
+    assert res_ok["ok"] is True
+
+    # _sync_managed_timers skips/disables astra-player-settle.timer on a LIVE host
+    prefix = tmp_path / "live_host"
+    dropin = prefix / "etc" / "systemd" / "system" / "astra-execution-coordinator.service.d" / "90-live-mainnet.conf"
+    dropin.parent.mkdir(parents=True, exist_ok=True)
+    dropin.write_text("[Service]\nExecStart=/usr/bin/python3 --mode LIVE\n", encoding="utf-8")
+    rel_dir = tmp_path / "rel"
+    (rel_dir / "deploy" / "xxproject_server" / "systemd_units_unified").mkdir(parents=True, exist_ok=True)
+    sys_calls: list[list[str]] = []
+
+    def _fake_deploy_run(cmd, **_kw):
+        sys_calls.append(list(cmd))
+        if cmd[:2] == ["systemctl", "is-active"]:
+            return _FakeCompleted("active\n")
+        return _FakeCompleted("")
+
+    monkeypatch.setattr(deployer.subprocess, "run", _fake_deploy_run)
+    synced = deployer._sync_managed_timers(
+        ["astra-player-sync.timer", "astra-player-settle.timer"], rel_dir, prefix=prefix
+    )
+    assert synced == ["astra-player-sync.timer"]
+    assert ["systemctl", "disable", "--now", "astra-player-settle.timer"] in sys_calls
+    assert ["systemctl", "enable", "astra-player-settle.timer"] not in sys_calls
+
+    # _install_systemd_units preserves 90-live-production.conf across player-sync, player-deal, and workbench-v20!
+    unit_src = rel_dir / "deploy" / "xxproject_server" / "systemd_units_unified"
+    unit_src.mkdir(parents=True, exist_ok=True)
+    for uname in ("astra-player-sync.service", "astra-player-deal.service", "astra-workbench-v20.service"):
+        (unit_src / uname).write_text(f"[Service]\nDescription={uname}\n", encoding="utf-8")
+        drop_d = prefix / "etc" / "systemd" / "system" / f"{uname}.d"
+        drop_d.mkdir(parents=True, exist_ok=True)
+        (drop_d / "90-live-production.conf").write_text("[Service]\nEnvironment=ASTRA_PLAYER_EXECUTION_MODE=LIVE\n", encoding="utf-8")
+    exec_src = rel_dir / "deploy" / "xxproject_server" / "systemd_units_execution"
+    exec_src.mkdir(parents=True, exist_ok=True)
+    (exec_src / "astra-execution-coordinator.service").write_text("[Service]\nDescription=coord\n", encoding="utf-8")
+    _, backed_up = deployer._install_systemd_units(
+        rel_dir, prefix, prefix / "opt" / "xxproject", "rel-test", apply_units=True, no_systemd=True, with_execution=True
+    )
+    assert backed_up == []
+    for uname in ("astra-player-sync.service", "astra-player-deal.service", "astra-workbench-v20.service"):
+        assert (prefix / "etc" / "systemd" / "system" / f"{uname}.d" / "90-live-production.conf").is_file()
+
 
 
