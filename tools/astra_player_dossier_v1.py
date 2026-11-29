@@ -1557,6 +1557,9 @@ def _is_verified_revoke_event(event):
     if not isinstance(event, dict) or event.get('kind') != 'AI_REVOKE':
         return False
     body = event.get('body') if isinstance(event.get('body'), dict) else {}
+    auth = body.get('revoke_authorization')
+    if isinstance(auth, dict) and auth.get('authorized') is not True:
+        return False
     return (body.get('protocol_status') != 'DISCRETIONARY_REVOKE_UNVERIFIED'
             and body.get('shadow_action') != 'REVOKE_UNVERIFIED_ATTRIBUTION'
             and body.get('discretionary_revoke_attribution') != 'UNVERIFIED')

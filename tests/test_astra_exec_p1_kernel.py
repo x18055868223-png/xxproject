@@ -946,6 +946,7 @@ def test_rx_boolean_complement_mark_guard_and_10009_locked_protection(tmp_path: 
             revoke_review_id="rev_1",
             revoke_shadow_action="REVOKE_ALIGNED",
             revoke_at_ms=venue.server_time_ms,
+            condition_triggered=True,
         )
 
         # Stage 1 cancels TP first, then with missing mark -> MUST NOT fire blind IOC! Emits QUOTE_UNAVAILABLE_AT_REVOKE
@@ -1162,6 +1163,7 @@ def test_mandatory_multi_fault_combined_trajectory(tmp_path: Path):
         revoke_review_id="rev_mf",
         revoke_shadow_action="REVOKE_ALIGNED",
         revoke_at_ms=rev_at,
+        condition_triggered=True,
     )
     _step_once(st1, venue, ep.episode_id, cfg, p5_contract=p5_rev)
     assert st1.get_episode(ep.episode_id).exit_latched is True

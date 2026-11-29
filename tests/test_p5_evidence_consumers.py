@@ -824,7 +824,7 @@ def test_hold_rendering_unknowns_channel_readiness_and_prompt_preserved():
     # 3) Prompt constants preserved strictly
     assert review.P5_CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION == "player_initial_system@1.2-p5-candidate"
     assert hashlib.sha256(review.P5_CANDIDATE_INITIAL_SYSTEM_PROMPT.encode("utf-8")).hexdigest() == (
-        "b746c2d2f7f996d290992e01b11d9e4c4792a0e1afcacb900bbf0dfc678b6f34"
+        "7d174ae67cdf83c8e901789deef0bfbfb235214db437c01f38c4dd73a0705ec9"
     )
     assert review.HOLD_REVIEW_SYSTEM_PROMPT == (
         "你是中性回路影子持仓复核 AI。只可基于增量牌面输出 HOLD、REVOKE 或 UNKNOWN，严禁改选 Put/Call，严禁推翻已触发的 CONDITION_TRIGGERED。"

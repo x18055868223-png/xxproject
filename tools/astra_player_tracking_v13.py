@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from typing import Any, Mapping, Sequence
 import argparse
 import inspect
 import json
@@ -1487,7 +1488,7 @@ def _record_revoke_shadow_action(d, episode, frozen, quote, at, *, review_id):
 
 
 def _is_verified_revoke(record):
-    """Return True if a review decision or AI_REVOKE event represents a verified shadow revoke."""
+    """Return True iff a review decision or AI_REVOKE event represents a verified revoke (positive check)."""
     if not isinstance(record, dict):
         return False
     body = record.get('body') if isinstance(record.get('body'), dict) else record
@@ -1497,6 +1498,12 @@ def _is_verified_revoke(record):
     if (body.get('protocol_status') == 'DISCRETIONARY_REVOKE_UNVERIFIED'
             or body.get('shadow_action') == 'REVOKE_UNVERIFIED_ATTRIBUTION'
             or body.get('discretionary_revoke_attribution') == 'UNVERIFIED'):
+        return False
+    auth = body.get('revoke_authorization')
+    if isinstance(auth, dict) and auth.get('authorized') is not True:
+        return False
+    act = body.get('shadow_action')
+    if act is not None and act not in {'REVOKE_ALIGNED', 'REVOKE_DISCRETIONARY', 'REVOKE_PRE_ES_ENTRY'}:
         return False
     return True
 
@@ -2058,6 +2065,11 @@ def _record_review_event(d, episode, decision):
         'review_id', 'verdict', 'ai_management_verdict', 'mechanical_condition_state',
         'protocol_status', 'shadow_action', 'trigger_categories', 'affected_conditions',
         'discretionary_mapped_condition_ids', 'discretionary_revoke_attribution',
+        'condition_id_mapping_status', 'revoke_authorization', 'public_reply', 'model',
+        'reasoning_effort', 'usage', 'input_sha256', 'raw_sha256') if decision.get(k) is not None or k in (
+        'review_id', 'verdict', 'ai_management_verdict', 'mechanical_condition_state',
+        'protocol_status', 'shadow_action', 'trigger_categories', 'affected_conditions',
+        'discretionary_mapped_condition_ids', 'discretionary_revoke_attribution',
         'condition_id_mapping_status', 'public_reply', 'model', 'reasoning_effort',
         'usage', 'input_sha256', 'raw_sha256')}
     if decision.get('review_channel') is not None:
@@ -2548,6 +2560,7 @@ def _hold_review_context(
 def _build_hold_review_artifacts(
     *, frozen, ctx, batch, cats, review_reason, ard_comparison, t0_metrics,
     rev_id, raw_reply, actual_model, effort, usage_dict, http_status, req_ms, fin_ms, packet_hash,
+    live_auth_context=None, touch_status=None,
 ):
     prog_triggered = ctx['prog_triggered']
     mech_state = ctx['mech_state']
@@ -2556,12 +2569,14 @@ def _build_hold_review_artifacts(
     post_spots = ctx['post_spots']
     post_dists = ctx['post_dists']
     cur_flow_qualified = ctx['cur_flow_qualified']
-    parsed = review.parse_hold_review_response(
+    parsed = _call_with_supported_kwargs(
+        review.parse_hold_review_response,
         raw_reply,
         frozen_condition=frozen,
         program_triggered=prog_triggered,
         mechanical_state=mech_state,
         valid_condition_ids=entry_basis.get('valid_condition_ids'),
+        live_auth_context=live_auth_context,
     )
     raw_bytes = raw_reply.encode('utf-8')
     shadow_action = (
@@ -2606,6 +2621,8 @@ def _build_hold_review_artifacts(
         input_sha256=packet_hash,
         raw_sha256=dossier.sha(raw_bytes),
     )
+    if isinstance(parsed.get('revoke_authorization'), dict):
+        rev_decision['revoke_authorization'] = parsed['revoke_authorization']
     attempt_rec = dict(
         review_id=rev_id, status='VALID', model=actual_model, reasoning_effort=effort,
         requested_at_ms=req_ms, decided_at_ms=fin_ms,
@@ -2651,8 +2668,78 @@ def _build_hold_review_artifacts(
         channel_readiness=ctx['channel_readiness'],
         mechanical_condition_state=mech_state,
         trigger_categories=cats,
+        touch_status=touch_status,
     )
     return parsed, raw_bytes, shadow_action, verified_shadow_revoke, rev_decision, attempt_rec, review_snapshot
+
+
+def _is_active_position_revoke(
+    record,
+    *,
+    post_es: bool,
+    live_gate_enforced: bool = False,
+    condition_triggered: bool | None = None,
+) -> bool:
+    if not _is_verified_revoke(record):
+        return False
+    body = record.get('body') if isinstance(record.get('body'), dict) else record
+    auth = body.get('revoke_authorization') if isinstance(body.get('revoke_authorization'), dict) else None
+    act = body.get('shadow_action')
+    if live_gate_enforced:
+        if act == 'REVOKE_ALIGNED':
+            if not bool(body.get('program_triggered')):
+                return False
+            if condition_triggered is not None and condition_triggered is not True:
+                return False
+        else:
+            if not (isinstance(auth, dict) and auth.get('version') == 'live_revoke_auth@1' and auth.get('authorized') is True):
+                return False
+    if post_es and isinstance(auth, dict) and auth.get('scope') == 'PRE_ES_ENTRY':
+        return False
+    return True
+
+
+def _build_live_auth_context_doc(
+    *,
+    review_id: str,
+    dossier_id: str,
+    hand_id: str,
+    p5_episode_id: str,
+    exec_episode_id: str | None,
+    short_instrument: str,
+    input_sha256: str,
+    condition_sha256: str,
+    evidence_cutoff_ms: int,
+    requested_at_ms: int,
+    exec_scope_info: Mapping[str, Any],
+    touch_eval: Mapping[str, Any],
+    evidence_manifest: Mapping[str, Any],
+    program_triggered: bool,
+    valid_c_ids: Sequence[str],
+    live_gate_enforced: bool,
+) -> dict[str, Any]:
+    return {
+        'schema': 'live_auth_context@1',
+        'live_gate_enforced': bool(live_gate_enforced),
+        'recovery_valid': True,
+        'review_id': review_id,
+        'auth_context_ref': f'reviews/{review_id}/auth_context.json',
+        'dossier_id': dossier_id,
+        'hand_id': hand_id,
+        'p5_episode_id': p5_episode_id,
+        'exec_episode_id': exec_episode_id,
+        'short_instrument': short_instrument,
+        'input_sha256': input_sha256,
+        'condition_sha256': condition_sha256,
+        'evidence_cutoff_ms': evidence_cutoff_ms,
+        'requested_at_ms': requested_at_ms,
+        'position_scope': exec_scope_info.get('position_scope'),
+        'es_fill_anchor': dict(exec_scope_info.get('es_fill_anchor') or {}),
+        'touch_evaluation': dict(touch_eval),
+        'evidence_manifest': dict(evidence_manifest),
+        'program_triggered': bool(program_triggered),
+        'valid_c_ids': list(valid_c_ids),
+    }
 
 
 def _build_revoke_quote_files(*, frozen, link_record, ep_meta, rev_decision, revoke_at, quote_pt, t0_point, series_rows, review_snapshot):
@@ -2676,7 +2763,8 @@ def _build_revoke_quote_files(*, frozen, link_record, ep_meta, rev_decision, rev
 
 def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path=None, service=None, llm_config=None,
                            debounce_ms=review.DEFAULT_DEBOUNCE_MS, cooldown_ms=review.DEFAULT_COOLDOWN_MS,
-                           soft_budget=2, real_execution_context=None, live_budget_path=None, live_mode=None):
+                           soft_budget=2, real_execution_context=None, live_budget_path=None, live_mode=None,
+                           exec_status_path=None):
     """Detect A/B/C/D triggers, debounce/coalesce calls, run incremental HOLD/REVOKE/UNKNOWN review & shadow exit."""
     root = hand / 'tracking'
     link_record = load(root / 'link.json')
@@ -2687,7 +2775,8 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
     if frozen is None or decision is None:
         return None
     at = d.clock()
-    eff_live_mode = _resolve_eff_live_mode(live_mode, real_execution_context, now_ms=at)
+    eff_live_mode = _resolve_eff_live_mode(live_mode, real_execution_context, exec_status_path=exec_status_path, now_ms=at)
+    live_gate_enforced = _is_live_gate_enforced(live_mode, real_execution_context, exec_status_path=exec_status_path, now_ms=at)
     ep_meta = optional(episode / 'episode.json') or {}
     source_ctx = _source_entry_context(
         hand, side=frozen['contract'].get('side'), expiry_ms=frozen['contract'].get('expiry_ms')
@@ -2720,8 +2809,32 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
     if t0_metrics.get('expected_move_usd') is None and fallback_em is not None:
         t0_metrics = {**t0_metrics, 'expected_move_usd': fallback_em}
 
+    exec_scope_info = _resolve_real_exec_scope_and_es_anchor(
+        exec_status_path,
+        real_execution_context=real_execution_context,
+        dossier_id=hand.parent.parent.name,
+        hand_id=hand.name,
+        p5_episode_id=episode.name,
+        short_instrument=str((frozen.get('contract') or {}).get('short_instrument') or ''),
+        now_ms=at,
+        cutoff_ms=at,
+        live_gate_enforced=live_gate_enforced,
+    )
+    post_es_now = exec_scope_info.get('position_scope') == 'POST_ES_POSITION'
+    cond_triggered_now = any(isinstance(e, dict) and e.get('kind') == 'CONDITION_TRIGGERED' for e in ep_events)
     prior_reviews, last_review = _load_prior_reviews_and_context(episode)
-    verified_prior_revoke = next((r for r in reversed(prior_reviews) if _is_verified_revoke(r)), None)
+    verified_prior_revoke = next(
+        (
+            r for r in reversed(prior_reviews)
+            if _is_active_position_revoke(
+                r,
+                post_es=post_es_now,
+                live_gate_enforced=live_gate_enforced,
+                condition_triggered=cond_triggered_now,
+            )
+        ),
+        None,
+    )
     if verified_prior_revoke is not None:
         if not eff_live_mode and _can_auto_shadow_exit(link_record, ep_meta, verified_prior_revoke):
             with _short_writer(d):
@@ -2785,6 +2898,41 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
         entry_pin_snapshot=entry_pin_snapshot,
         expected_move_usd=t0_metrics.get('expected_move_usd'),
     )
+    if post_es_now:
+        touch_eval = evaluate_post_es_touch(
+            contract=frozen['contract'],
+            es_fill_at_ms=(exec_scope_info.get('es_fill_anchor') or {}).get('first_es_fill_at_ms'),
+            evidence_cutoff_ms=at,
+            index_path=ep_index,
+        )
+    elif exec_scope_info.get('position_scope') in {'PRE_ENTRY_NO_ES', 'PRE_ES_CONFIRMED', 'PRE_ES_INFLIGHT'}:
+        touch_eval = {'status': 'NOT_APPLICABLE_PRE_ES', 'qualified': False}
+    elif not live_gate_enforced:
+        touch_eval = {'status': 'SHADOW_ONLY', 'qualified': False}
+    else:
+        touch_eval = {
+            'status': 'UNKNOWN',
+            'qualified': False,
+            'reason': (exec_scope_info.get('es_fill_anchor') or {}).get('reason') or 'live_scope_unknown',
+        }
+    post_touch_qualified = bool(live_gate_enforced and touch_eval.get('status') == 'CONFIRMED_TOUCHED')
+    prior_touch_seen = any(r.get('touch_status') == 'CONFIRMED_TOUCHED' for r in prior_reviews)
+    if post_touch_qualified and not prior_touch_seen and not any(isinstance(t, dict) and t.get('category') == 'A' for t in triggers):
+        w_pt = touch_eval.get('witness_point') or {}
+        w_ts = w_pt.get('timestamp_ms') or at
+        w_px = w_pt.get('price_usd')
+        triggers.append({
+            'category': 'A',
+            'code': 'SHORT_STRIKE_TOUCH',
+            'signature': f'SHORT_STRIKE_TOUCH:{w_ts}',
+            'severity': 3,
+            'observed_at_ms': w_ts,
+            'evidence_at_ms': w_ts,
+            'facts': dict(w_pt),
+            'summary_cn': f'实盘短腿成交后已确认触及短腿边界（{w_px} USD @ {review._utc(w_ts)}）。',
+        })
+    cond_file_sha = dossier.sha(bounded(episode / 'condition.json'))
+    cond_sha = str(((link_record or {}).get('origin') or {}).get('condition_sha256') or cond_file_sha)
     cfg = _llm_settings(llm_config)
     live_ctx = real_execution_context if isinstance(real_execution_context, dict) else (
         dict(real_execution_context) if real_execution_context is not None else None
@@ -2868,6 +3016,50 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
                     if any(t.get('category') == 'A' for t in orphan_batch)
                     else 'coalesced_triggers'
                 )
+                orphan_auth_ctx = optional(call_dir / 'auth_context.json')
+                if live_gate_enforced:
+                    auth_ok = (
+                        isinstance(orphan_auth_ctx, dict)
+                        and orphan_auth_ctx.get('live_gate_enforced') is True
+                        and orphan_auth_ctx.get('review_id') == orphan_rev_id
+                        and orphan_auth_ctx.get('dossier_id') == hand.parent.parent.name
+                        and orphan_auth_ctx.get('hand_id') == hand.name
+                        and orphan_auth_ctx.get('p5_episode_id') == episode.name
+                        and bool(orphan_packet_hash)
+                        and orphan_auth_ctx.get('input_sha256') == orphan_packet_hash
+                        and orphan_auth_ctx.get('condition_sha256') == cond_sha
+                    )
+                    if not auth_ok:
+                        orphan_auth_ctx = {
+                            'schema': 'live_auth_context@1',
+                            'live_gate_enforced': True,
+                            'recovery_valid': False,
+                            'recovery_error': 'auth_context_unrecoverable_on_recovery',
+                            'review_id': orphan_rev_id,
+                            'auth_context_ref': f'reviews/{orphan_rev_id}/auth_context.json',
+                            'dossier_id': hand.parent.parent.name,
+                            'hand_id': hand.name,
+                            'p5_episode_id': episode.name,
+                            'exec_episode_id': None,
+                            'input_sha256': orphan_packet_hash,
+                            'condition_sha256': cond_sha,
+                            'position_scope': 'LIVE_UNKNOWN_SCOPE',
+                            'es_fill_anchor': {'status': 'UNKNOWN', 'reason': 'auth_context_unrecoverable_on_recovery'},
+                            'touch_evaluation': {'status': 'UNKNOWN', 'reason': 'auth_context_unrecoverable_on_recovery'},
+                            'evidence_manifest': {'evidence_refs': [], 'counter_refs': []},
+                            'program_triggered': orphan_ctx['prog_triggered'],
+                        }
+                else:
+                    orphan_auth_ctx = None
+                orphan_touch_status = (
+                    ((orphan_auth_ctx.get('touch_evaluation') or {}).get('status') if isinstance(orphan_auth_ctx, dict) else None)
+                    or touch_eval.get('status')
+                )
+                orphan_post_touch = bool(
+                    isinstance(orphan_auth_ctx, dict)
+                    and orphan_auth_ctx.get('recovery_valid', True)
+                    and ((orphan_auth_ctx.get('touch_evaluation') or {}).get('status') == 'CONFIRMED_TOUCHED')
+                )
                 try:
                     (
                         o_parsed, o_raw_bytes, _o_shadow, o_verified_revoke,
@@ -2879,6 +3071,7 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
                         actual_model=orphan_model, effort=orphan_effort, usage_dict=orphan_usage,
                         http_status=reply_doc.get('http_status'), req_ms=orphan_req_ms,
                         fin_ms=orphan_fin_ms, packet_hash=orphan_packet_hash,
+                        live_auth_context=orphan_auth_ctx, touch_status=orphan_touch_status,
                     )
                 except Exception as parse_exc:
                     dossier.write(call_dir / 'parse_failed.json', dossier.encode(dict(
@@ -2916,6 +3109,7 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
                             t0_point=t0_point, series_rows=series_rows, review_snapshot=o_snapshot,
                         )
                     o_req_sanitized = review.sanitize_model_request(req_doc) if isinstance(req_doc, dict) else {}
+                    o_auth_files = {'auth_context.json': dossier.encode(orphan_auth_ctx)} if isinstance(orphan_auth_ctx, dict) else {}
                     dossier.publish(episode / 'reviews' / orphan_rev_id, {
                         'input.md': orphan_input_bytes,
                         'request.json': dossier.encode(o_req_sanitized),
@@ -2923,6 +3117,7 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
                         'attempt.json': dossier.encode(o_attempt),
                         'decision.json': dossier.encode(o_decision),
                         'review_snapshot.json': dossier.encode(o_snapshot),
+                        **o_auth_files,
                         **o_revoke_quote,
                     })
                     _record_review_event(d, episode, o_decision)
@@ -2936,7 +3131,13 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
                                 'at_ms': orphan_req_ms,
                                 'evidence_at_ms': o_item.get('evidence_at_ms') if isinstance(o_item.get('evidence_at_ms'), int) else None,
                             })
-                    o_eff_verdict = o_parsed['verdict'] if o_verified_revoke or o_parsed['verdict'] != 'REVOKE' else None
+                    o_active_revoke = _is_active_position_revoke(
+                        o_decision,
+                        post_es=post_es_now,
+                        live_gate_enforced=live_gate_enforced,
+                        condition_triggered=cond_triggered_now,
+                    )
+                    o_eff_verdict = o_parsed['verdict'] if (o_active_revoke or o_parsed['verdict'] != 'REVOKE') else None
                     prior_state = _call_with_supported_kwargs(
                         review.complete_review_action,
                         prior_state,
@@ -2945,11 +3146,12 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
                         verdict=o_eff_verdict,
                         cooldown_ms=cooldown_ms,
                         expected_inflight_started_at_ms=started,
+                        post_touch_qualified=orphan_post_touch,
                     )
                     dossier.write(state_path, dossier.encode(prior_state), replace=True)
                     prior_reviews.append(o_decision)
                     recovered_orphan_id = orphan_rev_id
-                    if o_verified_revoke:
+                    if o_active_revoke:
                         recovered_orphan_revoke = (o_decision, o_snapshot)
                 break
         if prior_state.get('inflight') and isinstance(started, int) and prior_reviews:
@@ -2963,24 +3165,30 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
             )
             if completed is not None:
                 _record_review_event(d, episode, completed)
-                shadow_act = completed.get('shadow_action')
-                proto_st = completed.get('protocol_status')
-                rec_verified_revoke = (
-                    (shadow_act in {'REVOKE_ALIGNED', 'REVOKE_DISCRETIONARY'})
-                    or (shadow_act is None and proto_st != 'DISCRETIONARY_REVOKE_UNVERIFIED')
+                rec_verified_revoke = _is_active_position_revoke(
+                    completed,
+                    post_es=post_es_now,
+                    live_gate_enforced=live_gate_enforced,
+                    condition_triggered=cond_triggered_now,
                 )
                 rec_verdict = completed['verdict'] if (rec_verified_revoke or completed['verdict'] != 'REVOKE') else None
+                rec_post_touch = bool(completed.get('touch_status') == 'CONFIRMED_TOUCHED')
                 prior_state = _call_with_supported_kwargs(
                     review.complete_review_action,
                     prior_state, now_ms=completed['decided_at_ms'], success=True,
                     verdict=rec_verdict, cooldown_ms=cooldown_ms,
                     expected_inflight_started_at_ms=started,
+                    post_touch_qualified=rec_post_touch,
                 )
+        if post_es_now and verified_prior_revoke is None and prior_state.get('revoked'):
+            # A prior PRE_ES_ENTRY revoke halts entry only when ES later fills; never deadlock post-ES reviews.
+            prior_state = {**prior_state, 'revoked': False}
         next_state, action = _call_with_supported_kwargs(
             review.schedule_review_action,
             prior_state, triggers, now_ms=at, debounce_ms=debounce_ms,
             cooldown_ms=cooldown_ms, stale_inflight_ms=stale_inflight_ms,
             max_ordinary_reviews=soft_budget,
+            post_touch_qualified=post_touch_qualified,
         )
         rem_hold_svc_s = (eff_service_deadline - time.monotonic()) if eff_service_deadline is not None else None
         deferred_hold_budget = False
@@ -3170,6 +3378,25 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
             real_t0_summary['net_credit_after_fee_btc'] = live_ctx['actual_net_credit_per_btc']
             real_t0_summary['actual_net_credit_per_btc'] = live_ctx['actual_net_credit_per_btc']
 
+    evidence_manifest = None
+    live_clock_context = None
+    if live_gate_enforced:
+        evidence_manifest, live_clock_context = _build_hold_evidence_manifest(
+            contract=frozen['contract'],
+            frozen_entry_at_ms=frozen['entry_at_ms'],
+            es_anchor=(exec_scope_info.get('es_fill_anchor') or {}),
+            touch_eval=touch_eval,
+            batch=batch,
+            ctx=ctx,
+            t0_metrics=t0_metrics,
+            last_review=last_review,
+            checks_count=len(check_ev_list),
+            ep_events=ep_events,
+            ard_comparison=ard_comparison,
+            quote_info=quote_info,
+            at=at,
+        )
+
     input_md = _call_with_supported_kwargs(
         review.build_hold_review_input,
         contract=frozen['contract'],
@@ -3221,12 +3448,16 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
         review_channel=review_channel,
         new_qualified_data_present=new_qualified_data_present,
         channel_readiness=channel_readiness,
+        live_mode=live_gate_enforced,
+        live_clock_context=live_clock_context,
+        evidence_manifest=evidence_manifest,
     )
     req_ms = d.clock()
     input_bytes = input_md.encode('utf-8')
     packet_hash = dossier.sha(input_bytes)
     rev_id = dossier.identity('rev', req_ms, cats, packet_hash)
-    hold_req_payload = review.build_hold_review_request_payload(
+    hold_req_payload = _call_with_supported_kwargs(
+        review.build_hold_review_request_payload,
         input_md,
         model=cfg['model'],
         reasoning_effort=cfg.get('reasoning_effort'),
@@ -3235,15 +3466,46 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
         packet_hash=packet_hash,
         requested_at_ms=req_ms,
         fidelity='EXACT',
+        live_mode=live_gate_enforced,
     )
+    auth_context_doc = None
+    if live_gate_enforced:
+        c_dict = entry_basis.get('C') if isinstance(entry_basis.get('C'), Mapping) else {}
+        valid_c_ids = [
+            cid for cid, ctxt in c_dict.items()
+            if str(cid).upper().startswith('C') and isinstance(ctxt, str) and ctxt.strip() and ctxt.strip() != 'NOT_RECORDED'
+        ]
+        auth_context_doc = _build_live_auth_context_doc(
+            review_id=rev_id,
+            dossier_id=hand.parent.parent.name,
+            hand_id=hand.name,
+            p5_episode_id=episode.name,
+            exec_episode_id=exec_scope_info.get('exec_episode_id'),
+            short_instrument=str((frozen.get('contract') or {}).get('short_instrument') or ''),
+            input_sha256=packet_hash,
+            condition_sha256=cond_sha,
+            evidence_cutoff_ms=at,
+            requested_at_ms=req_ms,
+            exec_scope_info=exec_scope_info,
+            touch_eval=touch_eval,
+            evidence_manifest=evidence_manifest or {'evidence_refs': [], 'counter_refs': []},
+            program_triggered=prog_triggered,
+            valid_c_ids=valid_c_ids,
+            live_gate_enforced=True,
+        )
     eff_hold_timeout_s = hold_timeout_s
     if eff_service_deadline is not None:
         eff_hold_timeout_s = min(eff_hold_timeout_s, max(1.0, (eff_service_deadline - time.monotonic()) - 20.0))
     call = episode / 'review_calls' / rev_id
-    dossier.publish(call, {'input.md': input_bytes,
-                           'request.json': dossier.encode(review.sanitize_model_request(hold_req_payload)),
-                           'dispatch.json': dossier.encode(dict(started_at_ms=d.clock(), requested_at_ms=req_ms,
-                                                                model=cfg['model'], timeout_s=eff_hold_timeout_s))})
+    call_files = {
+        'input.md': input_bytes,
+        'request.json': dossier.encode(review.sanitize_model_request(hold_req_payload)),
+        'dispatch.json': dossier.encode(dict(started_at_ms=d.clock(), requested_at_ms=req_ms,
+                                             model=cfg['model'], timeout_s=eff_hold_timeout_s)),
+    }
+    if auth_context_doc is not None:
+        call_files['auth_context.json'] = dossier.encode(auth_context_doc)
+    dossier.publish(call, call_files)
     try:
         llm_res = _call_with_supported_kwargs(
             review.call_chat_llm,
@@ -3275,6 +3537,7 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
             rev_id=rev_id, raw_reply=raw_reply, actual_model=actual_model, effort=effort,
             usage_dict=usage_dict, http_status=llm_res.get('http_status'), req_ms=req_ms,
             fin_ms=fin_ms, packet_hash=packet_hash,
+            live_auth_context=auth_context_doc, touch_status=touch_eval.get('status'),
         )
         revoke_quote = {}
         if verified_shadow_revoke and not eff_live_mode:
@@ -3293,6 +3556,7 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
             )
         with _short_writer(d):
             fresh_state = optional(state_path) or next_state
+            auth_pub = {'auth_context.json': dossier.encode(auth_context_doc)} if auth_context_doc is not None else {}
             dossier.publish(episode / 'reviews' / rev_id, {
                 'input.md': input_bytes,
                 'request.json': dossier.encode(review.sanitize_model_request(hold_req_payload)),
@@ -3300,15 +3564,23 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
                 'attempt.json': dossier.encode(attempt_rec),
                 'decision.json': dossier.encode(rev_decision),
                 'review_snapshot.json': dossier.encode(review_snapshot),
+                **auth_pub,
                 **revoke_quote,
             })
             _record_review_event(d, episode, rev_decision)
-            effective_verdict = parsed['verdict'] if verified_shadow_revoke or parsed['verdict'] != 'REVOKE' else None
+            active_complete_revoke = _is_active_position_revoke(
+                rev_decision,
+                post_es=post_es_now,
+                live_gate_enforced=live_gate_enforced,
+                condition_triggered=prog_triggered,
+            )
+            effective_verdict = parsed['verdict'] if (active_complete_revoke or parsed['verdict'] != 'REVOKE') else None
             if fresh_state.get('inflight') and fresh_state.get('inflight_started_at_ms') == dispatch_started_ms:
                 done_state = _call_with_supported_kwargs(
                     review.complete_review_action,
                     fresh_state, now_ms=fin_ms, success=True, verdict=effective_verdict,
                     cooldown_ms=cooldown_ms, expected_inflight_started_at_ms=dispatch_started_ms,
+                    post_touch_qualified=post_touch_qualified,
                 )
                 dossier.write(state_path, dossier.encode(done_state), replace=True)
         result_out = dict(
@@ -3317,8 +3589,11 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
             protocol_status=parsed['protocol_status'], shadow_action=shadow_action,
             review_channel=review_channel,
             new_qualified_data_present=new_qualified_data_present,
+            touch_status=touch_eval.get('status'),
             usage=usage_dict,
         )
+        if isinstance(parsed.get('revoke_authorization'), dict):
+            result_out['revoke_authorization'] = parsed['revoke_authorization']
     except Exception as exc:
         if (episode / 'reviews' / rev_id / 'decision.json').is_file():
             return dict(triggers=triggers, action='RECOVERY_PENDING', review_id=rev_id, error=type(exc).__name__)
@@ -3594,8 +3869,8 @@ def archive_settled_live_executions(d, settled_ledger_path=None, *, exec_status_
     return archived_rows
 
 
-def _resolve_live_execution_context_for_hand(exec_status_path, hand_name, now_ms=None):
-    """Read coordinator public_status.json (read-only) and return normalized real_execution_context if hand is active and fresh."""
+def _load_fresh_exec_status(exec_status_path, *, now_ms=None):
+    """Read and validate coordinator public_status.json freshness without raising."""
     import math
     cand_path = exec_status_path or os.environ.get('ASTRA_EXEC_STATUS_PATH')
     if not cand_path:
@@ -3610,25 +3885,588 @@ def _resolve_live_execution_context_for_hand(exec_status_path, hand_name, now_ms
         payload = json.loads(p.read_text(encoding='utf-8'))
     except (OSError, ValueError, TypeError):
         return None
+    if not isinstance(payload, dict) or bool(payload.get('stale')):
+        return None
+    gen_ms = payload.get('generated_at_ms')
+    if isinstance(gen_ms, bool) or not isinstance(gen_ms, (int, float)) or not math.isfinite(float(gen_ms)):
+        return None
+    raw_limit = payload.get('stale_after_ms')
+    stale_limit = (
+        int(raw_limit)
+        if (isinstance(raw_limit, (int, float)) and not isinstance(raw_limit, bool) and int(raw_limit) > 0)
+        else 45_000
+    )
+    ref_now = int(now_ms) if now_ms is not None else int(time.time() * 1000)
+    age_ms = ref_now - int(gen_ms)
+    if age_ms > stale_limit or age_ms < -5_000:
+        return None
+    return payload
+
+
+def _is_live_gate_enforced(live_mode, real_execution_context, exec_status_path=None, *, now_ms=None) -> bool:
+    """Return True whenever real execution gating (LIVE / MAINNET / TESTNET) applies."""
+    if _resolve_eff_live_mode(live_mode, real_execution_context, exec_status_path=exec_status_path, now_ms=now_ms):
+        return True
+    env_mode = os.environ.get('ASTRA_PLAYER_EXECUTION_MODE', '').strip().upper()
+    if env_mode in {'LIVE', 'MAINNET', 'TESTNET'}:
+        return True
+    if isinstance(real_execution_context, dict):
+        ctx_mode = str(real_execution_context.get('mode') or '').strip().upper()
+        if ctx_mode in {'LIVE', 'MAINNET', 'TESTNET'}:
+            return True
+    payload = _load_fresh_exec_status(exec_status_path, now_ms=now_ms)
+    if isinstance(payload, dict):
+        st_mode = str(payload.get('mode') or '').strip().upper()
+        if st_mode in {'LIVE', 'MAINNET', 'TESTNET'}:
+            return True
+    return False
+
+
+def _resolve_real_exec_scope_and_es_anchor(
+    exec_status_path,
+    *,
+    real_execution_context,
+    dossier_id: str,
+    hand_id: str,
+    p5_episode_id: str,
+    short_instrument: str,
+    now_ms: int,
+    cutoff_ms: int,
+    live_gate_enforced: bool,
+) -> dict[str, Any]:
+    """Resolve current execution episode scope and earliest confirmed real ES fill anchor from ledger.trades."""
+    import math
+    if not live_gate_enforced:
+        return {
+            'position_scope': 'SHADOW_ONLY',
+            'es_fill_anchor': {'status': 'SHADOW_ONLY'},
+            'exec_episode_id': None,
+        }
+
+    payload = _load_fresh_exec_status(exec_status_path, now_ms=now_ms)
+    if not isinstance(payload, dict):
+        return {
+            'position_scope': 'LIVE_UNKNOWN_SCOPE',
+            'es_fill_anchor': {'status': 'UNKNOWN', 'reason': 'exec_status_missing_or_stale'},
+            'exec_episode_id': None,
+        }
+    st_mode = str(payload.get('mode') or '').strip().upper()
+    if st_mode not in {'LIVE', 'MAINNET', 'TESTNET'}:
+        return {
+            'position_scope': 'LIVE_UNKNOWN_SCOPE',
+            'es_fill_anchor': {'status': 'UNKNOWN', 'reason': f'exec_status_mode_invalid:{st_mode or "empty"}'},
+            'exec_episode_id': None,
+        }
+
+    active = payload.get('active_episode')
+    if isinstance(active, dict) and str(active.get('hand_id') or '') == str(hand_id):
+        ep_id = str(active.get('episode_id') or '').strip()
+        act_dos = str(active.get('dossier_id') or '').strip()
+        act_p5_ep = str(active.get('p5_episode_id') or '').strip()
+        act_short = str(active.get('short_instrument') or '').strip()
+        if (
+            (act_dos and act_dos != str(dossier_id))
+            or (act_p5_ep and act_p5_ep != str(p5_episode_id))
+            or (act_short and act_short != str(short_instrument))
+            or not ep_id
+        ):
+            return {
+                'position_scope': 'LIVE_UNKNOWN_SCOPE',
+                'es_fill_anchor': {'status': 'UNKNOWN', 'reason': 'exec_episode_identity_mismatch'},
+                'exec_episode_id': ep_id or None,
+            }
+
+        ledger = active.get('ledger')
+        trades = ledger.get('trades') if isinstance(ledger, dict) else None
+        if not isinstance(trades, list):
+            return {
+                'position_scope': 'LIVE_UNKNOWN_SCOPE',
+                'es_fill_anchor': {'status': 'UNKNOWN', 'reason': 'exec_ledger_trades_missing'},
+                'exec_episode_id': ep_id,
+            }
+
+        valid_es_fills: list[tuple[int, float, str]] = []
+        seen_tids: set[str] = set()
+        for tr in trades:
+            if not isinstance(tr, dict):
+                return {
+                    'position_scope': 'LIVE_UNKNOWN_SCOPE',
+                    'es_fill_anchor': {'status': 'UNKNOWN', 'reason': 'malformed_trade_record'},
+                    'exec_episode_id': ep_id,
+                }
+            if str(tr.get('purpose') or '').upper() != 'ES':
+                continue
+            tid = str(tr.get('trade_id') or '').strip()
+            if tid and tid in seen_tids:
+                continue
+            direction = str(tr.get('direction') or '').lower()
+            inst = str(tr.get('instrument_name') or '').strip()
+            ts_ms = tr.get('timestamp_ms')
+            raw_qty = tr.get('qty_btc')
+            if isinstance(raw_qty, bool):
+                qty_val = float('nan')
+            else:
+                try:
+                    qty_val = float(raw_qty)
+                except (ValueError, TypeError):
+                    qty_val = float('nan')
+            if (
+                direction != 'sell'
+                or inst != str(short_instrument)
+                or not math.isfinite(qty_val)
+                or qty_val <= 0.0
+                or type(ts_ms) is not int
+                or ts_ms <= 0
+                or ts_ms > cutoff_ms
+            ):
+                return {
+                    'position_scope': 'LIVE_UNKNOWN_SCOPE',
+                    'es_fill_anchor': {'status': 'UNKNOWN', 'reason': 'invalid_or_future_es_trade_record'},
+                    'exec_episode_id': ep_id,
+                }
+            if tid:
+                seen_tids.add(tid)
+            valid_es_fills.append((ts_ms, qty_val, tid))
+
+        if valid_es_fills:
+            first_es_ts = min(item[0] for item in valid_es_fills)
+            total_qty = sum(item[1] for item in valid_es_fills)
+            return {
+                'position_scope': 'POST_ES_POSITION',
+                'es_fill_anchor': {
+                    'status': 'CONFIRMED',
+                    'first_es_fill_at_ms': first_es_ts,
+                    'es_qty_btc': round(total_qty, 8),
+                    'short_instrument': short_instrument,
+                    'exec_episode_id': ep_id,
+                    'fill_count': len(valid_es_fills),
+                },
+                'exec_episode_id': ep_id,
+            }
+
+        try:
+            es_filled_f = float(active.get('es_filled_btc') or 0.0)
+            short_pos_f = abs(float(active.get('short_pos_btc') or 0.0))
+            matched_f = float(active.get('matched_qty_btc') or 0.0)
+        except (ValueError, TypeError):
+            es_filled_f = short_pos_f = matched_f = float('nan')
+        cmds = active.get('commands') if isinstance(active.get('commands'), list) else []
+        es_cmd_has_fill = any(
+            isinstance(c, dict)
+            and str(c.get('purpose') or '').upper() == 'ES'
+            and dossier.player.number(c.get('filled_amount') or 0) not in (None, 0.0)
+            and float(c.get('filled_amount') or 0) > 0.0
+            for c in cmds
+        )
+        es_inflight = any(
+            isinstance(c, dict)
+            and str(c.get('purpose') or '').upper() == 'ES'
+            and str(c.get('status') or '') in {'PREPARED_UNKNOWN', 'SUBMIT_UNKNOWN', 'OPEN', 'CANCEL_UNKNOWN'}
+            for c in cmds
+        )
+        if (
+            str(active.get('phase') or '') == 'ENTRY'
+            and payload.get('facts_asof_ms') is not None
+            and math.isfinite(es_filled_f) and es_filled_f == 0.0
+            and math.isfinite(short_pos_f) and short_pos_f == 0.0
+            and math.isfinite(matched_f) and matched_f == 0.0
+            and not es_cmd_has_fill
+            and not bool(active.get('cashflow_settled'))
+        ):
+            return {
+                'position_scope': 'PRE_ES_INFLIGHT' if es_inflight else 'PRE_ES_CONFIRMED',
+                'es_fill_anchor': {
+                    'status': 'NONE_CONFIRMED',
+                    'short_instrument': short_instrument,
+                    'exec_episode_id': ep_id,
+                },
+                'exec_episode_id': ep_id,
+            }
+
+        return {
+            'position_scope': 'LIVE_UNKNOWN_SCOPE',
+            'es_fill_anchor': {'status': 'UNKNOWN', 'reason': 'es_fill_anchor_unavailable_or_invalid'},
+            'exec_episode_id': ep_id,
+        }
+
+    history = payload.get('history_episodes') if isinstance(payload.get('history_episodes'), list) else []
+    for hist in history:
+        if isinstance(hist, dict) and str(hist.get('hand_id') or '') == str(hand_id):
+            return {
+                'position_scope': 'LIVE_UNKNOWN_SCOPE',
+                'es_fill_anchor': {'status': 'UNKNOWN', 'reason': 'hand_already_in_exec_history'},
+                'exec_episode_id': str(hist.get('episode_id') or '').strip() or None,
+            }
+
+    return {
+        'position_scope': 'PRE_ENTRY_NO_ES',
+        'es_fill_anchor': {'status': 'NONE_CONFIRMED', 'short_instrument': short_instrument},
+        'exec_episode_id': None,
+    }
+
+
+def evaluate_post_es_touch(*, contract, es_fill_at_ms, evidence_cutoff_ms, index_path) -> dict[str, Any]:
+    """Evaluate short-strike touch strictly from post-ES closed eligible index_path samples up to evidence_cutoff_ms."""
+    if not isinstance(contract, dict):
+        return {'status': 'UNKNOWN', 'qualified': False, 'reason': 'invalid_contract'}
+    side = str(contract.get('side') or '').strip().lower()
+    strike = dossier.player.number(contract.get('short_strike_usd'))
+    expiry_ms = contract.get('expiry_ms')
+    if side not in {'put', 'call'} or strike is None or strike <= 0 or type(expiry_ms) is not int:
+        return {'status': 'UNKNOWN', 'qualified': False, 'reason': 'invalid_contract'}
+    if (
+        type(es_fill_at_ms) is not int
+        or es_fill_at_ms <= 0
+        or es_fill_at_ms >= expiry_ms
+        or type(evidence_cutoff_ms) is not int
+        or es_fill_at_ms > evidence_cutoff_ms
+    ):
+        return {'status': 'UNKNOWN', 'qualified': False, 'reason': 'invalid_es_anchor_or_cutoff'}
+    if (
+        not isinstance(index_path, dict)
+        or index_path.get('index_name') != 'btc_usd'
+        or index_path.get('expiry_ms') != expiry_ms
+        or not isinstance(index_path.get('points'), list)
+    ):
+        return {'status': 'UNKNOWN', 'qualified': False, 'reason': 'index_path_unavailable_or_mismatch'}
+
+    try:
+        semantics = dossier.player._chart_semantics(index_path)
+    except ValueError:
+        return {'status': 'UNKNOWN', 'qualified': False, 'reason': 'unsupported_index_timestamp_semantics'}
+    chart_delay = dossier.MINUTE if semantics in dossier.player._CHART_DELAY_SEMANTICS else 0
+    min_valid_ts = (es_fill_at_ms // dossier.MINUTE + 1) * dossier.MINUTE
+    max_valid_ts = min(evidence_cutoff_ms - chart_delay, expiry_ms - 1)
+    if max_valid_ts < min_valid_ts:
+        return {
+            'status': 'UNKNOWN',
+            'qualified': False,
+            'reason': 'no_post_es_eligible_minute_yet',
+            'min_valid_ts': min_valid_ts,
+            'max_valid_ts': max_valid_ts,
+        }
+
+    valid_by_ts: dict[int, float] = {}
+    for row in index_path.get('points') or ():
+        if not isinstance(row, (list, tuple)) or len(row) != 2:
+            continue
+        ts, px = row
+        if type(ts) is not int:
+            continue
+        if ts < min_valid_ts or ts > max_valid_ts:
+            continue
+        p_val = dossier.player.number(px)
+        if p_val is None or p_val <= 0:
+            continue
+        valid_by_ts[ts] = float(p_val)
+
+    if not valid_by_ts:
+        return {
+            'status': 'UNKNOWN',
+            'qualified': False,
+            'reason': 'no_valid_post_es_index_samples',
+            'min_valid_ts': min_valid_ts,
+            'max_valid_ts': max_valid_ts,
+        }
+
+    ordered_pts = sorted(valid_by_ts.items())
+    touch_pts = [
+        (ts, px)
+        for ts, px in ordered_pts
+        if (px <= float(strike) if side == 'put' else px >= float(strike))
+    ]
+    worst_t, worst_p = (
+        min(ordered_pts, key=lambda item: (item[1], item[0]))
+        if side == 'put'
+        else max(ordered_pts, key=lambda item: (item[1], -item[0]))
+    )
+    worst_margin_pct = round(
+        ((worst_p - float(strike)) if side == 'put' else (float(strike) - worst_p)) / float(strike) * 100.0,
+        4,
+    )
+    max_expected_min = (max_valid_ts // dossier.MINUTE) * dossier.MINUTE
+    expected_minutes = list(range(min_valid_ts, max_expected_min + 1, dossier.MINUTE))
+    covered_minutes = [m for m in expected_minutes if m in valid_by_ts]
+
+    if touch_pts:
+        wt, wp = touch_pts[0]
+        return {
+            'status': 'CONFIRMED_TOUCHED',
+            'qualified': True,
+            'witness_point': {'timestamp_ms': wt, 'price_usd': wp},
+            'worst_post_es_point': {'timestamp_ms': worst_t, 'price_usd': worst_p},
+            'post_es_min_margin_pct': worst_margin_pct,
+            'covered_minutes': len(covered_minutes),
+            'expected_minutes': len(expected_minutes),
+            'min_valid_ts': min_valid_ts,
+            'max_valid_ts': max_valid_ts,
+            'semantics': semantics,
+        }
+
+    full_coverage = bool(expected_minutes) and (len(covered_minutes) == len(expected_minutes))
+    if full_coverage:
+        return {
+            'status': 'NOT_OBSERVED_SUFFICIENT_COVERAGE',
+            'qualified': False,
+            'witness_point': None,
+            'worst_post_es_point': {'timestamp_ms': worst_t, 'price_usd': worst_p},
+            'post_es_min_margin_pct': worst_margin_pct,
+            'covered_minutes': len(covered_minutes),
+            'expected_minutes': len(expected_minutes),
+            'min_valid_ts': min_valid_ts,
+            'max_valid_ts': max_valid_ts,
+            'semantics': semantics,
+        }
+
+    return {
+        'status': 'UNKNOWN',
+        'qualified': False,
+        'reason': 'incomplete_post_es_minute_coverage',
+        'witness_point': None,
+        'worst_post_es_point': {'timestamp_ms': worst_t, 'price_usd': worst_p},
+        'post_es_min_margin_pct': worst_margin_pct,
+        'covered_minutes': len(covered_minutes),
+        'expected_minutes': len(expected_minutes),
+        'min_valid_ts': min_valid_ts,
+        'max_valid_ts': max_valid_ts,
+        'semantics': semantics,
+    }
+
+
+def _build_hold_evidence_manifest(
+    *,
+    contract,
+    frozen_entry_at_ms: int,
+    es_anchor: Mapping[str, Any],
+    touch_eval: Mapping[str, Any],
+    batch: Sequence[Mapping[str, Any]],
+    ctx: Mapping[str, Any],
+    t0_metrics: Mapping[str, Any] | None = None,
+    last_review: Mapping[str, Any] | None = None,
+    checks_count: int = 0,
+    ep_events: Sequence[Mapping[str, Any]],
+    ard_comparison: Mapping[str, Any] | None,
+    quote_info: Mapping[str, Any] | None,
+    at: int,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build compact channel-qualified evidence_manifest and live_clock_context bound to cutoff `at`."""
+    ev_refs: list[dict[str, Any]] = []
+    cnt_refs: list[dict[str, Any]] = []
+    latest_m = ctx.get('latest_m') if isinstance(ctx.get('latest_m'), Mapping) else {}
+    t0_m = t0_metrics if isinstance(t0_metrics, Mapping) else {}
+    last_r = last_review if isinstance(last_review, Mapping) else {}
+    post_spots = ctx.get('post_spots') or []
+    post_dists = ctx.get('post_dists') or []
+    latest_spot = post_spots[-1] if post_spots else latest_m.get('spot_usd')
+    latest_dist = post_dists[-1] if post_dists else latest_m.get('short_distance_pct')
+    latest_obs_ts = review._row_ts(latest_m) or (touch_eval.get('max_valid_ts') if isinstance(touch_eval.get('max_valid_ts'), int) else None)
+    side = str(contract.get('side') or '').lower()
+    strike = dossier.player.number(contract.get('short_strike_usd'))
+
+    first_es_ts = es_anchor.get('first_es_fill_at_ms')
+    anchor_floor = first_es_ts if isinstance(first_es_ts, int) and first_es_ts > 0 else frozen_entry_at_ms
+
+    # E1: Post-ES path / margin observation (only if actual new observation after anchor_floor)
+    worst_pt = touch_eval.get('worst_post_es_point') if isinstance(touch_eval.get('worst_post_es_point'), Mapping) else None
+    if worst_pt is not None and isinstance(worst_pt.get('timestamp_ms'), int):
+        w_ts = worst_pt['timestamp_ms']
+        w_px = worst_pt.get('price_usd')
+        e1_delay = dossier.MINUTE if touch_eval.get('semantics') in dossier.player._CHART_DELAY_SEMANTICS else 0
+        ev_refs.append({
+            'id': 'E1',
+            'channel': 'index_path',
+            'qualification': 'QUALIFIED_ACTIVE',
+            'qualified': True,
+            'is_new_info': True,
+            'usable_for_revoke_new_ref': True,
+            'observed_at_ms': w_ts,
+            'available_at_ms': w_ts + e1_delay,
+            'window': f"{dossier.utc(anchor_floor).strftime('%H:%M')}~{dossier.utc(at).strftime('%H:%M')}Z",
+            'summary': (
+                f"ES后最不利有效采样 {w_px:,.2f} USD（余量 {touch_eval.get('post_es_min_margin_pct')}%；"
+                f"当前指数 {latest_spot:,.2f} / 余量 {latest_dist:.2f}%）"
+                if dossier.player.number(latest_spot) is not None and dossier.player.number(latest_dist) is not None
+                else f"ES后最不利有效采样 {w_px:,.2f} USD（余量 {touch_eval.get('post_es_min_margin_pct')}%）"
+            ),
+        })
+    elif isinstance(latest_obs_ts, int) and latest_obs_ts <= at and dossier.player.number(latest_spot) is not None:
+        is_new_track = latest_obs_ts > anchor_floor
+        ev_refs.append({
+            'id': 'E1',
+            'channel': 'tracker_path',
+            'qualification': 'QUALIFIED_ACTIVE' if is_new_track else 'BASELINE',
+            'qualified': is_new_track,
+            'is_new_info': is_new_track,
+            'usable_for_revoke_new_ref': is_new_track,
+            'observed_at_ms': latest_obs_ts,
+            'available_at_ms': latest_obs_ts,
+            'summary': f"追踪现价 {latest_spot:,.2f} USD，短腿余量 {latest_dist:.2f}%",
+        })
+
+    # E2: Spot flow channel (strictly qualified per channel; mark cross-entry rolling window truthfully)
+    flow_qual_st = ctx.get('flow_qual_status') or 'UNKNOWN'
+    cur_flow_ok = bool(ctx.get('cur_flow_qualified'))
+    flow_asof = latest_m.get('flow_asof_ms') if isinstance(latest_m.get('flow_asof_ms'), int) else None
+    flow_basis = latest_m.get('flow_window_basis') if isinstance(latest_m.get('flow_window_basis'), Mapping) else {}
+    flow_start_ms = flow_basis.get('start_ms') if isinstance(flow_basis.get('start_ms'), int) else None
+    flow_avail = flow_basis.get('available_at_ms') if isinstance(flow_basis.get('available_at_ms'), int) else flow_asof
+    crosses_es = bool(isinstance(first_es_ts, int) and isinstance(flow_start_ms, int) and flow_start_ms < first_es_ts)
+    if flow_asof is not None and flow_asof <= at and (flow_avail is None or flow_avail <= at):
+        t0_flow_asof = t0_m.get('flow_asof_ms') if isinstance(t0_m.get('flow_asof_ms'), int) else 0
+        last_rev_flow_asof = last_r.get('flow_asof_ms') if isinstance(last_r.get('flow_asof_ms'), int) else 0
+        flow_baseline_ts = max(anchor_floor, t0_flow_asof, last_rev_flow_asof)
+        prev_basis = last_r.get('flow_window_basis') if isinstance(last_r.get('flow_window_basis'), Mapping) else {}
+        same_snapshot_vals = bool(
+            last_r
+            and last_r.get('flow_cvd_4h') is not None
+            and latest_m.get('flow_cvd_4h') == last_r.get('flow_cvd_4h')
+            and latest_m.get('flow_direction') == last_r.get('flow_direction')
+            and flow_basis.get('last_bar_index') is not None
+            and flow_basis.get('last_bar_index') == prev_basis.get('last_bar_index')
+        )
+        flow_new = bool(cur_flow_ok and flow_asof > flow_baseline_ts and not same_snapshot_vals)
+        ev_refs.append({
+            'id': 'E2',
+            'channel': 'spot_flow',
+            'qualification': str(flow_qual_st),
+            'qualified': cur_flow_ok,
+            'is_new_info': flow_new,
+            'usable_for_revoke_new_ref': cur_flow_ok,
+            'observed_at_ms': flow_asof,
+            'available_at_ms': flow_avail or flow_asof,
+            'window': (
+                f"{dossier.utc(flow_start_ms).strftime('%H:%M')}~{dossier.utc(flow_asof).strftime('%H:%M')}Z"
+                + (" [跨建仓滚动]" if crosses_es else "")
+                if flow_start_ms else None
+            ),
+            'summary': (
+                f"现货流 {latest_m.get('flow_direction')}（4h CVD {latest_m.get('flow_cvd_4h')}, 12h CVD {latest_m.get('flow_cvd_12h')}）"
+                if cur_flow_ok else f"现货流资格 {flow_qual_st}（不可作新增流向依据）"
+            ),
+        })
+
+    # E3: Pin / ARD comparison channel
+    if isinstance(ard_comparison, Mapping):
+        pm = str(ard_comparison.get('pin_eval_mode') or 'UNKNOWN')
+        pin_ok = pm in {'same_measure_ard', 'position_only'} and ard_comparison.get('current_sample_available') is True
+        pin_ts = ard_comparison.get('pin_computed_at_ms') or ard_comparison.get('check_at_ms')
+        if isinstance(pin_ts, int) and pin_ts <= at:
+            pin_changed = bool(ard_comparison.get('pin_price_changed'))
+            pin_events = ard_comparison.get('new_neighborhood_events')
+            pin_new = bool(pin_ok and (pin_changed or (isinstance(pin_events, list) and len(pin_events) > 0)))
+            ev_refs.append({
+                'id': 'E3',
+                'channel': 'pin_structure',
+                'qualification': f'OBSERVED_ALIGNED:{pm}' if pin_ok else pm,
+                'qualified': pin_ok,
+                'is_new_info': pin_new,
+                'usable_for_revoke_new_ref': pin_ok,
+                'observed_at_ms': pin_ts,
+                'available_at_ms': pin_ts,
+                'summary': (
+                    f"Pin {ard_comparison.get('old_pin')} -> {ard_comparison.get('new_pin')}（模式 {pm}，迁移={pin_changed}）"
+                    if pin_ok else f"Pin/ARD 状态 {pm}（不可用作有效迁移依据）"
+                ),
+            })
+
+    # E4: Mechanical M1 status
+    ev_refs.append({
+        'id': 'E4',
+        'channel': 'mechanical_m1',
+        'qualification': 'PROGRAM_FACT',
+        'qualified': True,
+        'is_new_info': bool(ctx.get('prog_triggered')),
+        'usable_for_revoke_new_ref': bool(ctx.get('prog_triggered')),
+        'observed_at_ms': ctx.get('latest_chk_ms') if isinstance(ctx.get('latest_chk_ms'), int) else at,
+        'available_at_ms': at,
+        'summary': f"M1={ctx.get('mech_state')}（checks={int(checks_count)}）",
+    })
+
+    # Optional E5: Post-entry historical CORRECTION event if newly available after anchor_floor
+    corr_evs = [
+        ev for ev in ep_events
+        if isinstance(ev, Mapping)
+        and ev.get('kind') == 'CORRECTION'
+        and isinstance(ev.get('recorded_at_ms'), int)
+        and anchor_floor < ev['recorded_at_ms'] <= at
+    ]
+    if corr_evs:
+        last_corr = corr_evs[-1]
+        ev_refs.append({
+            'id': 'E5',
+            'channel': 'correction',
+            'qualification': 'QUALIFIED_ACTIVE',
+            'qualified': True,
+            'is_new_info': True,
+            'usable_for_revoke_new_ref': True,
+            'observed_at_ms': last_corr.get('observed_at_ms') or last_corr['recorded_at_ms'],
+            'available_at_ms': last_corr['recorded_at_ms'],
+            'summary': f"持仓后更正事实：{str((last_corr.get('body') or {}).get('summary') or last_corr.get('event_id'))[:120]}",
+        })
+
+    # Optional E_OBS: quote summary is observe-only (cannot satisfy new_refs by itself)
+    if isinstance(quote_info, Mapping) and quote_info.get('short_buyback_ask_btc') is not None:
+        q_at = quote_info.get('short_quote_asof_ms') or at
+        if isinstance(q_at, int) and q_at <= at:
+            ev_refs.append({
+                'id': 'E_OBS_QUOTE',
+                'channel': 'observe_quote',
+                'qualification': 'OBSERVE_ONLY',
+                'qualified': False,
+                'is_new_info': False,
+                'usable_for_revoke_new_ref': False,
+                'observed_at_ms': q_at,
+                'available_at_ms': q_at,
+                'summary': f"短腿买回参考Ask {quote_info.get('short_buyback_ask_btc')} BTC（仅供退出摩擦比较）",
+            })
+
+    # Explicit counterevidence candidates strictly from present card facts (program does not infer semantic sufficiency)
+    if not ctx.get('prog_triggered') and ctx.get('mech_state') in {'INTACT', 'NOT_DUE'}:
+        cnt_refs.append({'id': 'K1', 'channel': 'mechanical_m1', 'summary': f"M1={ctx.get('mech_state')}（尚未触发原机械破坏规则）"})
+    spot_val = dossier.player.number(latest_spot)
+    if spot_val is not None and strike is not None:
+        outside_now = (spot_val > float(strike)) if side == 'put' else (spot_val < float(strike))
+        if outside_now:
+            cnt_refs.append({'id': 'K2', 'channel': 'index_spot', 'summary': f'当前现货/追踪指数 {spot_val:,.2f} 仍位于短腿 {strike:,.0f} 外侧'})
+    if touch_eval.get('status') == 'NOT_OBSERVED_SUFFICIENT_COVERAGE':
+        cnt_refs.append({'id': 'K3', 'channel': 'post_es_path', 'summary': 'ES成交后已覆盖分钟采样中暂未观测到触及短腿'})
+    if cur_flow_ok:
+        fdir = str(latest_m.get('flow_direction') or '').strip().lower()
+        non_adverse = (fdir not in {'bearish', 'neutral_to_bearish'}) if side == 'put' else (fdir not in {'bullish', 'neutral_to_bullish'})
+        if non_adverse and fdir:
+            cnt_refs.append({'id': 'K4', 'channel': 'spot_flow', 'summary': f'当前对齐4h现货主动流为 {fdir}，非典型单边不利流'})
+    if isinstance(ard_comparison, Mapping) and ard_comparison.get('pin_eval_mode') in {'same_measure_ard', 'position_only'} and ard_comparison.get('pin_price_changed') is False:
+        cnt_refs.append({'id': 'K5', 'channel': 'pin_structure', 'summary': f'同口径参考 Pin 维持在 {ard_comparison.get("new_pin")} USD 未发生向短腿迁移'})
+
+    b_trig = next((t for t in (batch or ()) if isinstance(t, Mapping) and t.get('category') == 'B'), None)
+    b_margin = ((b_trig.get('facts') or {}).get('latest_short_distance_pct') if isinstance(b_trig, Mapping) else latest_dist)
+    entry_reval_ev = next((e for e in reversed(ep_events) if isinstance(e, Mapping) and e.get('kind') == 'ENTRY_REVALIDATED'), None)
+    reval_body = (entry_reval_ev.get('body') if isinstance(entry_reval_ev, Mapping) and isinstance(entry_reval_ev.get('body'), Mapping) else None)
+
+    clock_ctx = {
+        'frozen_entry_at_ms': frozen_entry_at_ms,
+        'entry_revalidated': reval_body,
+        'position_scope': 'POST_ES_POSITION' if es_anchor.get('status') == 'CONFIRMED' else es_anchor.get('status'),
+        'es_fill_anchor': dict(es_anchor),
+        'touch_evaluation': dict(touch_eval),
+        'b_trigger_margin_pct': b_margin,
+        'post_es_min_margin_pct': touch_eval.get('post_es_min_margin_pct'),
+        'flow_crosses_es_entry': crosses_es,
+        'flow_start_ms': flow_start_ms,
+        'first_es_fill_at_ms': first_es_ts,
+    }
+    return {'evidence_refs': ev_refs, 'counter_refs': cnt_refs}, clock_ctx
+
+
+def _resolve_live_execution_context_for_hand(exec_status_path, hand_name, now_ms=None):
+    """Read coordinator public_status.json (read-only) and return normalized real_execution_context if hand is active and fresh."""
+    import math
+    payload = _load_fresh_exec_status(exec_status_path, now_ms=now_ms)
     if not isinstance(payload, dict):
         return None
     mode = str(payload.get('mode') or '').upper()
-    if bool(payload.get('stale')) or mode not in {'TESTNET', 'LIVE'}:
+    if mode not in {'TESTNET', 'LIVE', 'MAINNET'}:
         return None
-    if 'generated_at_ms' in payload:
-        gen_ms = payload.get('generated_at_ms')
-        if isinstance(gen_ms, bool) or not isinstance(gen_ms, (int, float)) or not math.isfinite(float(gen_ms)):
-            return None
-        raw_limit = payload.get('stale_after_ms')
-        stale_limit = (
-            int(raw_limit)
-            if (isinstance(raw_limit, (int, float)) and not isinstance(raw_limit, bool) and int(raw_limit) > 0)
-            else 45_000
-        )
-        ref_now = int(now_ms) if now_ms is not None else int(time.time() * 1000)
-        age_ms = ref_now - int(gen_ms)
-        if age_ms > stale_limit or age_ms < -5_000:
-            return None
     active = payload.get('active_episode')
     if not isinstance(active, dict):
         return None
@@ -3654,7 +4492,7 @@ def _resolve_live_execution_context_for_hand(exec_status_path, hand_name, now_ms
     facts_known = payload.get('facts_asof_ms') is not None
     if phase != 'ENTRY' and short_pos <= 0.0 and (facts_known or matched_qty <= 0.0):
         return None
-    ctx = {'live_episode_id': str(active.get('episode_id') or hand_name)}
+    ctx = {'live_episode_id': str(active.get('episode_id') or hand_name), 'mode': mode}
     entry_ms = active.get('entry_started_at_ms') or active.get('created_at_ms')
     if entry_ms is not None and not isinstance(entry_ms, bool):
         try:
@@ -3683,16 +4521,44 @@ def _resolve_live_execution_context_for_hand(exec_status_path, hand_name, now_ms
 
 def sync(d, hand, service, *, index_path=None, check_due=False, archive_root=None,
          run_review=False, llm_config=None, debounce_ms=review.DEFAULT_DEBOUNCE_MS, cooldown_ms=review.DEFAULT_COOLDOWN_MS,
-         soft_budget=2, real_execution_context=None, live_budget_path=None, live_mode=None):
+         soft_budget=2, real_execution_context=None, live_budget_path=None, live_mode=None, exec_status_path=None):
     """Copy the native tracker evidence; optionally run due fixed-clock checks and event-triggered hold reviews."""
     root = hand / 'tracking'
     link_record = load(root / 'link.json')
     episode = hand.parent.parent / 'episodes' / link_record['origin']['dossier_episode_id']
     episode_meta = optional(episode / 'episode.json')
     frozen = load(episode / 'condition.json')
-    eff_live_mode = _resolve_eff_live_mode(live_mode, real_execution_context, now_ms=d.clock())
+    at_sync = d.clock()
+    eff_live_mode = _resolve_eff_live_mode(live_mode, real_execution_context, exec_status_path=exec_status_path, now_ms=at_sync)
+    live_gate_enforced = _is_live_gate_enforced(live_mode, real_execution_context, exec_status_path=exec_status_path, now_ms=at_sync)
+    sync_scope = _resolve_real_exec_scope_and_es_anchor(
+        exec_status_path,
+        real_execution_context=real_execution_context,
+        dossier_id=hand.parent.parent.name,
+        hand_id=hand.name,
+        p5_episode_id=episode.name,
+        short_instrument=str((frozen.get('contract') or {}).get('short_instrument') or ''),
+        now_ms=at_sync,
+        cutoff_ms=at_sync,
+        live_gate_enforced=live_gate_enforced,
+    )
+    ep_events_sync = sorted((load(p) for p in (episode / 'events').glob('*.json')),
+                           key=lambda e: (e['recorded_at_ms'], e['event_id']))
+    cond_triggered_sync = any(isinstance(e, dict) and e.get('kind') == 'CONDITION_TRIGGERED' for e in ep_events_sync)
+    post_es_sync = sync_scope.get('position_scope') == 'POST_ES_POSITION'
     prior_reviews, _last_review = _load_prior_reviews_and_context(episode)
-    verified_prior_revoke = next((r for r in reversed(prior_reviews) if _is_verified_revoke(r)), None)
+    verified_prior_revoke = next(
+        (
+            r for r in reversed(prior_reviews)
+            if _is_active_position_revoke(
+                r,
+                post_es=post_es_sync,
+                live_gate_enforced=live_gate_enforced,
+                condition_triggered=cond_triggered_sync,
+            )
+        ),
+        None,
+    )
     if verified_prior_revoke is not None and eff_live_mode:
         return dict(
             state='LIVE_REVOKED_EXITING',
@@ -3883,7 +4749,7 @@ def sync(d, hand, service, *, index_path=None, check_due=False, archive_root=Non
             d, hand, exported, archive_root=archive_root, index_path=ep_index,
             service=service, llm_config=llm_config, debounce_ms=debounce_ms, cooldown_ms=cooldown_ms,
             soft_budget=soft_budget, real_execution_context=real_execution_context,
-            live_budget_path=live_budget_path, live_mode=eff_live_mode)
+            live_budget_path=live_budget_path, live_mode=eff_live_mode, exec_status_path=exec_status_path)
     if (not eff_live_mode) and archived and (settlement_state == 'settled' or (terminal is None and settlement_state == 'delivery_price_unavailable')):
         with _short_writer(d):
             current = optional(root / 'terminal.json')
@@ -7667,6 +8533,7 @@ def sync_open(
                 real_execution_context=live_ctx,
                 live_budget_path=live_budget_path,
                 live_mode=live_mode,
+                exec_status_path=exec_status_path,
             ))
             with _short_writer(d):
                 d.summary(load(hand / 'expected.json')['expiry_ms'])
@@ -7851,7 +8718,8 @@ def main(argv=None):
                                  real_execution_context=_resolve_live_execution_context_for_hand(
                                      args.exec_status_path, hand.name, now_ms=d.clock()),
                                  live_budget_path=args.live_budget_path,
-                                 live_mode=_is_live_production_mode(args.exec_status_path, now_ms=d.clock())))
+                                 live_mode=_is_live_production_mode(args.exec_status_path, now_ms=d.clock()),
+                                 exec_status_path=args.exec_status_path))
                 with _short_writer(d):
                     d.summary(load(hand / 'expected.json')['expiry_ms'])
         print(dossier.encode(out).decode('utf-8'), end='')

@@ -241,7 +241,7 @@ def test_prompt_sha256_and_receipt_identity():
 
     assert sha_v10 == "653168703cd80d6ef6a0c0243d8a380bd2c2b8dbf8c76de45045124fb66a88e6"
     assert sha_v11 == "98ae4aaae928f5d6dd9914aad2832df6642d0530d4ad0317231a987ea6c83137"
-    assert sha_v12 == "b746c2d2f7f996d290992e01b11d9e4c4792a0e1afcacb900bbf0dfc678b6f34"
+    assert sha_v12 == "7d174ae67cdf83c8e901789deef0bfbfb235214db437c01f38c4dd73a0705ec9"
 
     req1 = review.build_initial_request_payload(
         "# mock user prompt",

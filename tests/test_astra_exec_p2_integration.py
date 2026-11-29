@@ -560,12 +560,27 @@ def _write_p5_event(
     review_id: str = "rev_001",
     shadow_action: str = "REVOKE_ALIGNED",
     protocol_status: str = "REVOKE_VERIFIED",
+    with_mechanical_trigger: bool = True,
 ) -> Path:
     ev_dir = dossier_root / "dossiers" / dossier_id / "episodes" / ep_id / "events"
     ev_dir.mkdir(parents=True, exist_ok=True)
     fname = f"ev_{ts_ms}_{kind.lower()}.json"
     body: dict[str, Any] = {}
     if kind == "AI_REVOKE":
+        if with_mechanical_trigger and shadow_action == "REVOKE_ALIGNED" and protocol_status not in {"DISCRETIONARY_REVOKE_UNVERIFIED", "UNVERIFIED"}:
+            trig_p = ev_dir / f"ev_{ts_ms - 1}_condition_triggered.json"
+            if not trig_p.exists():
+                trig_p.write_text(
+                    json.dumps(
+                        {
+                            "kind": "CONDITION_TRIGGERED",
+                            "recorded_at_ms": ts_ms - 1,
+                            "observed_at_ms": ts_ms - 1,
+                            "body": {"result": {"status": "triggered"}},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
         body = {
             "review_id": review_id,
             "shadow_action": shadow_action,
@@ -1970,13 +1985,23 @@ def test_m1_real_wall_clock_subaccount_socket_startup_dcod_and_fast_poll(tmp_pat
             env="tn", subaccount_id="sub-tn-1", side="put",
             short_instrument="BTC-25NOV26-62000-P", long_instrument="BTC-25NOV26-60000-P",
             short_strike_usd=D("62000"), long_strike_usd=D("60000"),
-            expiry_ms=t_base + 3_600_000, contract_hash="ch_fp",
+            expiry_ms=t_base + 3_600_000,
+            contract_hash=contracts.compute_contract_hash(
+                dossier_id="d1",
+                hand_id="h_act",
+                p5_episode_id="e1",
+                decision_sha256="s1",
+                condition_sha256="s2",
+                short_instrument="BTC-25NOV26-62000-P",
+                long_instrument="BTC-25NOV26-60000-P",
+                expiry_ms=t_base + 3_600_000,
+            ),
             phase=contracts.LifecyclePhase.TP_MANAGED, created_at_ms=t_base - 2_000,
             target_qty_btc=D("0.1"), matched_qty_btc=D("0.1"),
             auth_epoch=1, entry_started_at_ms=t_base - 1_000, entry_closed=True,
         )
         unver_rev = contracts.P5DecisionContract(**{**fresh_c.__dict__, "hand_id": "h_act", "revoked": True, "revoke_shadow_action": "DISCRETIONARY_REVOKE_UNVERIFIED"})
-        ver_rev = contracts.P5DecisionContract(**{**fresh_c.__dict__, "hand_id": "h_act", "revoked": True, "revoke_shadow_action": "REVOKE_ALIGNED"})
+        ver_rev = contracts.P5DecisionContract(**{**fresh_c.__dict__, "hand_id": "h_act", "revoked": True, "condition_triggered": True, "revoke_shadow_action": "REVOKE_ALIGNED"})
         assert c_fp.has_fast_poll_trigger(dummy_ep, {"h_act": unver_rev}, t_base) is False
         assert c_fp.has_fast_poll_trigger(dummy_ep, {"h_act": ver_rev}, t_base) is True
     finally:

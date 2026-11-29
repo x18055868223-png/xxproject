@@ -933,6 +933,9 @@ class P5DecisionContract:
     revoke_review_id: str | None = None
     revoke_shadow_action: str | None = None
     revoke_at_ms: int | None = None
+    revoke_auth_scope: str | None = None
+    revoke_exec_episode_id: str | None = None
+    revoke_condition_sha256: str | None = None
     condition_triggered: bool = False
     condition_triggered_at_ms: int | None = None
     hold_review_llm_unavailable: bool = False

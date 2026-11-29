@@ -96,10 +96,11 @@ P5_CANDIDATE_INITIAL_SYSTEM_PROMPT = (
     "`\"entry_not_returned\"`（入场后严格越过短腿且至检查点仍未严格回到短腿外侧才触发），"
     "按上述 5 分钟时钟执行且须锁定 `require_outside_at_t0 = true`。\n"
     "4. 承担条件（C，对应 `accepted_conditions`）须独立于机械 M，简明写清四项："
-    "（1）冻结时正面承担的最强已知不利事实；（2）尚未排除承保依据的理由；"
+    "（1）冻结时正面承担的最强已知不利事实与普通恶化容忍范围；"
+    "（2）核心持续承担理由及该不利事实尚未排除承保依据的原因（`S` 仅解释初始相对选边；若 `S` 或 `ARD` 的某项依据确为持续承担的必要前提，须在此明确写出）；"
     "（3）关键来源、时钟或覆盖不确定性（标明 `OBSERVED_UNALIGNED` 或 `UNKNOWN`，严禁将资料缺失或未证实表述为“从未发生”）；"
-    "（4）独立于机械 M、可在越界前由系统盘中真实数据源复核的未来证伪事实（短腿外侧剩余余量与路径演变、时钟对齐后的同源 4h/12h 现货主动流、同口径本期 Pin/ARD 迁移）。"
-    "仅在机械越界后才成立的条件不算独立前置 C；不可观测项标 `UNKNOWN`；C 触发仅启动独立复核与留痕，不授权自动退出或交易。\n"
+    "（4）独立于机械 M1、可在越界前由系统盘中真实数据源复核的可观测证伪事实（短腿外侧剩余余量与路径演变、时钟对齐后的同源 4h/12h 现货主动流、同口径本期 Pin/ARD 迁移）。"
+    "仅在机械越界后才成立的条件不算独立前置 C；不可观测项标 `UNKNOWN`；C 触发仅启动独立复核与留痕；实盘中仅经程序核验通过的退出判断才会触发真实平仓。\n"
     "5. 文末附 `<ANNOTATION_JSON>...</ANNOTATION_JSON>`（合法 JSON 对象）："
     "`put`、`call`、`comparison`、`put_counter`、`call_counter` 须为上方正文逐字复制的完整连贯段落（禁止删改、浓缩或句中截断）；`depends_on_ard` 为显式布尔值。\n"
     "6. 若 Accept，须含 `condition_plan` 对象：`invalidation`（`\"new_entry\"` 或 `\"entry_not_returned\"`）、"
@@ -121,6 +122,21 @@ P5_STRICT_PROMPT_VERSIONS = frozenset({
 })
 HOLD_REVIEW_SYSTEM_PROMPT_VERSION = "player_hold_system@1.0"
 HOLD_REVIEW_SYSTEM_PROMPT = "你是中性回路影子持仓复核 AI。只可基于增量牌面输出 HOLD、REVOKE 或 UNKNOWN，严禁改选 Put/Call，严禁推翻已触发的 CONDITION_TRIGGERED。"
+LIVE_HOLD_REVIEW_SYSTEM_PROMPT_VERSION = "player_hold_system@1.1-live-underwriting"
+LIVE_HOLD_REVIEW_SYSTEM_PROMPT = (
+    "你是中性回路实盘持仓复核 AI。只可基于增量牌面输出 HOLD、REVOKE 或 UNKNOWN，严禁改选 Put/Call，严禁推翻已触发的 CONDITION_TRIGGERED。\n"
+    "你管理的是已有保护腿、风险受限的卖方垂直价差，是固定期限内的空间承保者，而非要求有利方向持续成立的趋势交易者。"
+    "中性、轻微不利、原短窗有利因素消退，均可能属于正常承担和到期盈利路径。"
+    "未触边不等于没有风险，应如实评估快速进逼等新增威胁。"
+    "有利因素消退不等于不利路径成立，不利路径出现不等于持续承担依据已失效。"
+    "B/C/D 等触发只是复核线索；触边本身、已接受风险的普通延续及 S 择优优势衰减均不自动证伪 C。"
+    "保护腿仅用于锁定极端尾部最大亏损，绝非短腿已失守且持仓后新增事实（如破位叠加同向流向转恶或结构迁移）已实质推翻核心 C 后继续扛损的理由；"
+    "不要因“距保护腿尚远”或“M1 尚未触发”而机械 HOLD。\n"
+    "管理问题是原固定责任是否继续值得承担，而非重新选边。区分冻结已知、建仓前变化、实际持仓后新增或新获知的事实。"
+    "原承担依据仅削弱而未实质推翻时 HOLD，说明后续观察事项；关键证据不足以判断时 UNKNOWN；核心 C 确被实质证伪时 REVOKE，无论程序目前是否允许真实执行。"
+    "REVOKE 必须关联实际冻结 C、引用有效新增事实、说明为何超出普通恶化范围、回应最强 HOLD 反证、比较退出与继续承担的未来风险、剩余收益及退出摩擦（已付建仓费属沉没成本）。不要为了获得执行授权而改变真实判断。\n"
+    "实盘中获程序授权的 REVOKE 会触发真实撤 TP 与退出；模型判断与执行授权分离。诚实输出判断，不以程序许可作为推理结论。"
+)
 _BANNED_REQUEST_KEYS = frozenset({
     "decision",
     "judgment",
@@ -748,12 +764,13 @@ def build_hold_review_request_payload(
     fidelity: str = "EXACT",
     fidelity_reason: str | None = None,
     metadata: Mapping[str, Any] | None = None,
+    live_mode: bool = False,
 ) -> dict[str, Any]:
     """Build canonical model request payload for an incremental hold review."""
     return _build_model_request_payload(
         stage="hold_review",
-        prompt_version=HOLD_REVIEW_SYSTEM_PROMPT_VERSION,
-        system_prompt=HOLD_REVIEW_SYSTEM_PROMPT,
+        prompt_version=(LIVE_HOLD_REVIEW_SYSTEM_PROMPT_VERSION if live_mode else HOLD_REVIEW_SYSTEM_PROMPT_VERSION),
+        system_prompt=(LIVE_HOLD_REVIEW_SYSTEM_PROMPT if live_mode else HOLD_REVIEW_SYSTEM_PROMPT),
         user_content=input_md_text,
         model=model,
         max_tokens=max_tokens,
@@ -2037,7 +2054,7 @@ def _detect_category_b(
     d0 = _num(t0.get("short_distance_pct"))
     d_prev = _num(prev_m.get("short_distance_pct"))
     d_now = _num(latest_m.get("short_distance_pct"))
-    if d0 is None or d0 <= 0 or d_prev is None or d_prev <= 0 or d_now is None or d_now <= 0:
+    if d0 is None or d0 <= 0 or d_prev is None or d_prev < 0 or d_now is None or d_now < 0:
         return None
 
     rel_half = d_now <= 0.50 * d0
@@ -2068,6 +2085,7 @@ def _detect_category_b(
     last_rev_spot = _num(rev.get("spot_usd"))
     last_rev_step = _int(rev.get("depth_step"))
     evaluated_b = "B" in (rev.get("evaluated_categories") or set())
+    near_zone_triggered = False
     if evaluated_b or last_rev_d is not None:
         if last_rev_d is not None:
             if d_now >= last_rev_d:
@@ -2080,13 +2098,14 @@ def _detect_category_b(
             near_zone = d_now <= 0.35 * last_rev_d and d_now < last_rev_d
             if not (step_jump or near_zone):
                 return None
+            near_zone_triggered = bool(near_zone)
         elif last_rev_step is not None and depth_step < last_rev_step + 2:
             return None
 
     t0_dollar_margin = round((spot0 - short_strike_usd) if side == "put" else (short_strike_usd - spot0), 2) if spot0 is not None else None
     latest_dollar_margin = round((spot_now - short_strike_usd) if side == "put" else (short_strike_usd - spot_now), 2) if spot_now is not None else None
 
-    return {
+    out_b: dict[str, Any] = {
         "category": "B",
         "code": "MARGIN_DETERIORATION",
         "signature": "MARGIN_DETERIORATION",
@@ -2106,6 +2125,9 @@ def _detect_category_b(
         },
         "summary_cn": f"短腿安全余量相对入场实质收缩（由 {d0:.2f}% 缩至 {d_now:.2f}%，风险阶梯 step_{depth_step}）。",
     }
+    if near_zone_triggered or d_now == 0:
+        out_b["evidence_at_ms"] = latest_ts
+    return out_b
 
 
 def _is_genuine_ard_event(event: Any, *, entry_at_ms: int, after_ms: int | None = None) -> bool:
@@ -2598,7 +2620,7 @@ def _is_priority_a_trigger(trigger: Mapping[str, Any]) -> bool:
     return (
         isinstance(trigger, Mapping)
         and trigger.get("category") == "A"
-        and trigger.get("code") in {"CONDITION_TRIGGERED", "BOUNDARY_BREACH"}
+        and trigger.get("code") in {"CONDITION_TRIGGERED", "BOUNDARY_BREACH", "SHORT_STRIKE_TOUCH"}
     )
 
 
@@ -2618,12 +2640,17 @@ def evaluate_review_gate(
     max_ordinary_reviews: int | None = DEFAULT_MAX_ORDINARY_REVIEWS,
     force: bool = False,
     data_verified: bool = True,
+    post_touch_qualified: bool = False,
     empty_skip_code: str = "NO_NEW_EVIDENCE",
     empty_skip_reason: str = "无新增实质触发证据。",
 ) -> dict[str, Any]:
     """Evaluate unified event gate (debounce, cooldown, data verification, and ordinary review soft budget)."""
     state = scheduler_state if isinstance(scheduler_state, Mapping) else {}
-    ordinary_count = int(state.get("ordinary_review_count") or 0)
+    ordinary_count = (
+        int(state.get("post_touch_ordinary_review_count") or 0)
+        if post_touch_qualified
+        else int(state.get("ordinary_review_count") or 0)
+    )
     pending = [t for t in (pending_triggers or ()) if isinstance(t, Mapping)]
     effective_debounce_ms = max(MIN_DEBOUNCE_MS, min(MAX_DEBOUNCE_MS, int(debounce_ms)))
 
@@ -2719,6 +2746,7 @@ def schedule_review_action(
     max_ordinary_reviews: int | None = DEFAULT_MAX_ORDINARY_REVIEWS,
     force: bool = False,
     data_verified: bool = True,
+    post_touch_qualified: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Pure debounce/coalescing scheduler transition for hold-review AI calls."""
     del cooldown_ms, retry_backoff_ms  # applied when completing/failing a dispatched review
@@ -2740,6 +2768,8 @@ def schedule_review_action(
         "last_review_at_ms": _int(raw.get("last_review_at_ms")),
         "dispatched_signatures": deepcopy(dict(raw.get("dispatched_signatures") or {})),
         "ordinary_review_count": int(raw.get("ordinary_review_count") or 0),
+        "post_touch_ordinary_review_count": int(raw.get("post_touch_ordinary_review_count") or 0),
+        "post_touch_dedup_reset": bool(raw.get("post_touch_dedup_reset", False)),
         "skip_counts": deepcopy(dict(raw.get("skip_counts") or {})),
         "last_skip": deepcopy(dict(raw["last_skip"])) if isinstance(raw.get("last_skip"), Mapping) else None,
     }
@@ -2748,6 +2778,11 @@ def schedule_review_action(
         return state, None
 
     dispatched = state["dispatched_signatures"]
+    if post_touch_qualified and not state.get("post_touch_dedup_reset"):
+        # Crossing from pre-touch into post-touch unlocks a distinct authorization regime; clear stale pre-touch B/C/D dedups once.
+        for sig_k in [k for k in dispatched if not str(k).startswith("A:")]:
+            dispatched.pop(sig_k, None)
+        state["post_touch_dedup_reset"] = True
     if state["inflight"]:
         started = state.get("inflight_started_at_ms")
         if not isinstance(started, int) or isinstance(started, bool) or (now_ms - started >= int(stale_inflight_ms)):
@@ -2831,6 +2866,7 @@ def schedule_review_action(
         max_ordinary_reviews=max_ordinary_reviews,
         force=force,
         data_verified=data_verified,
+        post_touch_qualified=post_touch_qualified,
         empty_skip_code=empty_skip_code,
         empty_skip_reason=empty_skip_reason,
     )
@@ -2874,6 +2910,7 @@ def complete_review_action(
     expected_inflight_started_at_ms: int | None = None,
     failure_kind: str | None = None,
     max_consecutive_failures: int = 3,
+    post_touch_qualified: bool = False,
 ) -> dict[str, Any]:
     """Record completion or failure of an inflight review call on scheduler state."""
     state = deepcopy(dict(scheduler_state))
@@ -2895,6 +2932,8 @@ def complete_review_action(
         state["circuit_open"] = False
         if not any(_is_priority_a_trigger(t) for t in batch):
             state["ordinary_review_count"] = int(state.get("ordinary_review_count") or 0) + 1
+            if post_touch_qualified:
+                state["post_touch_ordinary_review_count"] = int(state.get("post_touch_ordinary_review_count") or 0) + 1
         if str(verdict or "").strip().upper() == "REVOKE":
             state["revoked"] = True
     else:
@@ -3213,10 +3252,13 @@ def _format_flow_lines(data: Any, *, triggers: Sequence[Mapping[str, Any]] = ())
     return lines
 
 
-def _format_economics_lines(t0_summary: Any, quote_summary: Any) -> list[str]:
+def _format_economics_lines(t0_summary: Any, quote_summary: Any, *, live_mode: bool = False) -> list[str]:
     lines = []
     if isinstance(t0_summary, Mapping) and t0_summary.get("net_credit_after_fee_btc") is not None:
-        lines.append(f"- 锁定时费后净信用估计：{_fmt_num(t0_summary.get('net_credit_after_fee_btc'), 6, ' BTC')}（影子基准，不单独作退出理由）")
+        if live_mode:
+            lines.append(f"- 建仓费后净信用参考：{_fmt_num(t0_summary.get('net_credit_after_fee_btc'), 6, ' BTC')}（参考基准，不单独作退出理由）")
+        else:
+            lines.append(f"- 锁定时费后净信用估计：{_fmt_num(t0_summary.get('net_credit_after_fee_btc'), 6, ' BTC')}（影子基准，不单独作退出理由）")
     if isinstance(quote_summary, Mapping):
         ask = quote_summary.get("short_buyback_ask_btc")
         fee = quote_summary.get("short_buyback_fee_btc")
@@ -3226,7 +3268,10 @@ def _format_economics_lines(t0_summary: Any, quote_summary: Any) -> list[str]:
         if ask is not None and not gaps:
             lines.append(f"- 当前单买回短腿 Ask 估算：{_fmt_num(ask, 6, ' BTC')}（含预估手续费 {_fmt_num(fee, 6, ' BTC')}，合计 {_fmt_num(tot, 6, ' BTC')}；报价时钟 {_utc(q_at)}；假设保留保护腿至到期）")
         else:
-            lines.append(f"- 当前单买回短腿报价：暂不可靠成交（缺口：{', '.join(gaps) if gaps else '盘口不足'}；若 REVOKE 将仅记录撤销事实，不虚构止损收益）")
+            if live_mode:
+                lines.append(f"- 当前单买回短腿报价：暂不可靠成交（缺口：{', '.join(gaps) if gaps else '盘口不足'}；报价缺口不影响诚实输出判断）")
+            else:
+                lines.append(f"- 当前单买回短腿报价：暂不可靠成交（缺口：{', '.join(gaps) if gaps else '盘口不足'}；若 REVOKE 将仅记录撤销事实，不虚构止损收益）")
     elif quote_summary is not None:
         lines.extend(_kv_lines(quote_summary))
     return lines or ["- 暂无新增经济与盘口估值"]
@@ -3409,6 +3454,111 @@ def _derive_hold_channel_readiness(
     )
 
 
+def _format_live_clock_and_manifest_lines(
+    *,
+    live_clock_context: Mapping[str, Any] | None,
+    evidence_manifest: Mapping[str, Any] | None,
+) -> tuple[list[str], list[str]]:
+    clock_lines: list[str] = []
+    if isinstance(live_clock_context, Mapping):
+        clock_lines.append("### 实盘时钟与持仓期路径对照")
+        frozen_ms = _int(live_clock_context.get("frozen_entry_at_ms"))
+        if frozen_ms is not None:
+            clock_lines.append(f"- 冻结/发牌时钟：`{_utc(frozen_ms)}`（{frozen_ms}）")
+        reval = live_clock_context.get("entry_revalidated")
+        if isinstance(reval, Mapping) and _int(reval.get("revalidated_at_ms")) is not None:
+            checked_items = [
+                f"{k}={v}" for k, v in (
+                    ("mechanical_condition_state", reval.get("mechanical_condition_state")),
+                    ("price_state", reval.get("price_state")),
+                    ("tracker_status", reval.get("tracker_status")),
+                    ("latest_spot_usd", reval.get("latest_spot_usd")),
+                ) if v is not None
+            ]
+            clock_lines.append(
+                f"- 开仓前最近复验：`{_utc(reval.get('revalidated_at_ms'))}`"
+                + (f"（实际检查：{', '.join(checked_items)}）" if checked_items else "")
+            )
+        es_anchor = live_clock_context.get("es_fill_anchor")
+        if isinstance(es_anchor, Mapping):
+            st = str(es_anchor.get("status") or "UNKNOWN")
+            ts_es = _int(es_anchor.get("first_es_fill_at_ms"))
+            if st == "CONFIRMED" and ts_es is not None:
+                clock_lines.append(
+                    f"- 真实短腿成交锚点（ES）：`{_utc(ts_es)}`（{ts_es}，合约 {es_anchor.get('short_instrument') or '?'}，已确认成交 {es_anchor.get('es_qty_btc') or '?'} BTC）"
+                )
+            elif st == "NONE_CONFIRMED":
+                clock_lines.append(f"- 真实短腿成交锚点（ES）：尚未确认短腿成交（状态：{live_clock_context.get('position_scope') or st}）")
+            else:
+                clock_lines.append(f"- 真实短腿成交锚点（ES）：UNKNOWN（{es_anchor.get('reason') or '成交锚点或范围不可核验'}）")
+        touch_eval = live_clock_context.get("touch_evaluation")
+        if isinstance(touch_eval, Mapping):
+            t_status = str(touch_eval.get("status") or "UNKNOWN")
+            witness = touch_eval.get("witness_point") if isinstance(touch_eval.get("witness_point"), Mapping) else None
+            worst = touch_eval.get("worst_post_es_point") if isinstance(touch_eval.get("worst_post_es_point"), Mapping) else None
+            if t_status == "CONFIRMED_TOUCHED" and witness is not None:
+                clock_lines.append(
+                    f"- 实际持仓后触边状态：`CONFIRMED_TOUCHED`（最早见证：{_utc(witness.get('timestamp_ms'))} @ {_fmt_num(witness.get('price_usd'), 2, ' USD')}；"
+                    f"最低/最不利有效点：{_fmt_num((worst or {}).get('price_usd'), 2, ' USD')} @ {_utc((worst or {}).get('timestamp_ms'))}）"
+                )
+            elif t_status == "NOT_OBSERVED_SUFFICIENT_COVERAGE":
+                clock_lines.append(
+                    f"- 实际持仓后触边状态：`NOT_OBSERVED_SUFFICIENT_COVERAGE`（覆盖 {touch_eval.get('covered_minutes', 0)}/{touch_eval.get('expected_minutes', 0)} 分钟；"
+                    f"最接近短腿有效点：{_fmt_num((worst or {}).get('price_usd'), 2, ' USD')} @ {_utc((worst or {}).get('timestamp_ms'))}；仅指已观测分钟采样，不代表连续盘中从未触边）"
+                )
+            else:
+                clock_lines.append(
+                    f"- 实际持仓后触边状态：`UNKNOWN`（{touch_eval.get('reason') or '成交锚点或有效分钟覆盖不足，无法证实触边'}）"
+                )
+        b_margin = live_clock_context.get("b_trigger_margin_pct")
+        post_es_min_margin = live_clock_context.get("post_es_min_margin_pct")
+        if b_margin is not None or post_es_min_margin is not None:
+            clock_lines.append(
+                f"- 触发余量与真实持仓最低余量对照：B类触发余量 {_fmt_num(b_margin, 2, '%')} / 真实ES成交后有效路径最低余量 {_fmt_num(post_es_min_margin, 2, '%')}"
+            )
+        if live_clock_context.get("flow_crosses_es_entry"):
+            clock_lines.append(
+                f"- 跨建仓滚动窗口标注：当前现货流向窗口起点（{_utc(live_clock_context.get('flow_start_ms'))}）早于真实ES成交（{_utc(live_clock_context.get('first_es_fill_at_ms'))}），属跨建仓滚动窗口，不得虚构为纯 post-ES CVD。"
+            )
+
+    manifest_lines: list[str] = []
+    if isinstance(evidence_manifest, Mapping):
+        ev_refs = evidence_manifest.get("evidence_refs")
+        if isinstance(ev_refs, Sequence) and not isinstance(ev_refs, (str, bytes)):
+            manifest_lines.append("### 本轮可引用事实清单（Evidence IDs）")
+            if ev_refs:
+                for item in ev_refs:
+                    if not isinstance(item, Mapping):
+                        continue
+                    rid = item.get("id") or "?"
+                    ch = item.get("channel") or "?"
+                    qual = item.get("qualification") or "UNKNOWN"
+                    obs_txt = _utc(item.get("observed_at_ms")) if _int(item.get("observed_at_ms")) else "未知"
+                    avail_txt = _utc(item.get("available_at_ms")) if _int(item.get("available_at_ms")) else obs_txt
+                    tag = "合格信息增量" if item.get("is_new_info") and item.get("usable_for_revoke_new_ref") else (
+                        "基线/非增量" if item.get("usable_for_revoke_new_ref") else "不可用作new_refs"
+                    )
+                    win = f"，窗口 {item['window']}" if item.get("window") else ""
+                    manifest_lines.append(
+                        f"- `[{rid}]`（通道：{ch}；资格：{qual}；{tag}；观测 {obs_txt} / 可用 {avail_txt}{win}）：{item.get('summary') or item.get('value') or '—'}"
+                    )
+            else:
+                manifest_lines.append("- 当前无可用的格式化证据引用项。")
+        cnt_refs = evidence_manifest.get("counter_refs")
+        if isinstance(cnt_refs, Sequence) and not isinstance(cnt_refs, (str, bytes)):
+            manifest_lines.append("### 牌面明确反证候选（Counterevidence IDs）")
+            if cnt_refs:
+                for item in cnt_refs:
+                    if not isinstance(item, Mapping):
+                        continue
+                    manifest_lines.append(
+                        f"- `[{item.get('id') or '?'}]`（通道：{item.get('channel') or '?'}）：{item.get('summary') or '—'}"
+                    )
+            else:
+                manifest_lines.append("- 当前牌面不存在明确可列举的反证候选，`counter_refs` 可填 `[]` 并在正文简要说明。")
+    return clock_lines, manifest_lines
+
+
 def build_hold_review_input(
     *,
     contract: Mapping[str, Any],
@@ -3429,6 +3579,9 @@ def build_hold_review_input(
     review_channel: str | None = None,
     new_qualified_data_present: bool | None = None,
     channel_readiness: Mapping[str, Any] | None = None,
+    live_mode: bool = False,
+    live_clock_context: Mapping[str, Any] | None = None,
+    evidence_manifest: Mapping[str, Any] | None = None,
 ) -> str:
     """Render a pure-Chinese, decision-ready incremental hold-review card with C/M/UNKNOWN/OBSERVE separation."""
     side_norm = str(contract.get("side") or "").strip().lower()
@@ -3571,8 +3724,12 @@ def build_hold_review_input(
         "### 主动流向与 ARD 同口径结构",
         *_format_flow_lines(flow_summary, triggers=triggers),
         *_format_ard_lines(ard_summary),
-        "### 影子管理经济观察（仅作参考，不替代原条件承保结构判断）",
-        *_format_economics_lines(t0_summary, quote_summary),
+        (
+            "### 盘中退出摩擦与经济参考（已付建仓费属沉没成本，仅供退出摩擦与剩余收益对比）"
+            if live_mode
+            else "### 影子管理经济观察（仅作参考，不替代原条件承保结构判断）"
+        ),
+        *_format_economics_lines(t0_summary, quote_summary, live_mode=live_mode),
         "",
         "## 4. 程序的不可改写事实",
         "### 条件对照",
@@ -3674,6 +3831,15 @@ def build_hold_review_input(
         if eff_new_data
         else "当前无入场后新增合格数据（`new_qualified_data_present=False`）；严禁声称 C 已被证实仍有效，须如实说明未获新证据验证或输出 `UNKNOWN`。"
     )
+    exec_boundary_line = (
+        "- **执行与留痕边界**：实盘中获程序授权的 REVOKE 会触发真实撤 TP 与退出；模型判断与执行授权分离。诚实输出判断，不以程序许可作为推理结论。"
+        if live_mode
+        else "- **执行与留痕边界**：C 仅用于独立复核与留痕，不授权自动提前平仓、甩腿或交易。"
+    )
+    clock_lines, manifest_lines = _format_live_clock_and_manifest_lines(
+        live_clock_context=live_clock_context,
+        evidence_manifest=evidence_manifest,
+    )
     lines.extend([
         "",
         "## 复核证据分层（M / C / UNKNOWN / 仅供观察）",
@@ -3682,23 +3848,259 @@ def build_hold_review_input(
         f"- 1. **机械 M**：`{m_status_code}`（`CONDITION_TRIGGERED` / `NOT_TRIGGERED` / `UNKNOWN`；程序机械裁决不可改写）。",
         f"- 2. **独立 C 复核**：{c_review_line}",
         f"- 3. **不可判定/未观测项（UNKNOWN）**：{'；'.join(unknown_items) if unknown_items else '当前无显式阻塞缺口；若存在口径冲突或未观测项须如实标 `UNKNOWN`。'}",
-        "- 4. **仅供观察项（OBSERVE_ONLY）**：影子盘口买回估算、锁定时信用基准及非依赖结构背景仅作观察参考，不单独替代 M/C 结论。",
-        "- **执行与留痕边界**：C 仅用于独立复核与留痕，不授权自动提前平仓、甩腿或交易。",
+        "- 4. **仅供观察项（OBSERVE_ONLY）**：盘中买回报价估算、建仓参考净信用及非依赖结构背景仅作观察参考，不单独替代 M/C 结论。",
+        exec_boundary_line,
+        *clock_lines,
+        *manifest_lines,
     ])
 
+    key_facts_hint = (
+        '{"new_refs": ["E1"], "counter_refs": ["K1"]}'
+        if live_mode
+        else '["..."]'
+    )
+    live_revoke_req = (
+        "- 若输出 `REVOKE`：必须关联实际冻结 `C#`（不能只写 `S1`/`R1`/占位符）；`key_facts` 须使用 `{\"new_refs\": [\"E...\"], \"counter_refs\": [\"K...\"]}` 引用本轮可见合格新增事实与反证候选（无反证候选时填 `[]`），并在正文说明为何超出普通恶化范围、回应最强 HOLD 反证、比较退出与继续承担的未来风险与摩擦（已付建仓费属沉没成本）。"
+        if live_mode
+        else "- 若 `M1 = INTACT` 但判定 `REVOKE`（主动撤销），`affected_conditions` 必须清晰标明被推翻的具体 `C#` / `S#`（及 `R1` 如适用）。"
+    )
     lines.extend([
         "",
         "## 5. 唯一管理问题",
-        "- **唯一管理问题**：结合入场后真正新增的实质证据，最初继续承担该固定责任的判断是否已经被推翻？",
+        "- **承保角色认知**：你管理的是已有保护腿、风险受限的卖方垂直价差，是固定期限内的空间承保者，而非要求有利方向持续成立的趋势交易者；中性、轻微不利、原短窗有利因素消退，均可能属于正常承担和到期盈利路径。B/C/D 只是复核线索，触边本身、已接受风险的普通延续及 S 择优优势衰减均不自动证伪 C。",
+        "- **唯一管理问题**：结合真实新增的实质证据，最初继续承担该固定责任的判断是否已经被实质推翻？",
         "### 更新判断要求",
-        "- 只能输出唯一明确结论：`HOLD`、`REVOKE` 或 `UNKNOWN`。",
-        "- **严禁空洞套话**：禁止仅以“M1 未触发”或“D 仅作提醒”作为 `HOLD` 理由——若输出 `HOLD`，必须正面说明本次新增事实为何尚未推翻 `[C1..]` 与 `[S1]`。",
-        "- 若 `M1 = INTACT` 但判定 `REVOKE`（主动撤销），`affected_conditions` 必须清晰标明被推翻的具体 `C#` / `S#`（及 `R1` 如适用）。",
+        "- 只能输出唯一明确结论：`HOLD`、`REVOKE` 或 `UNKNOWN`。诚实输出判断，不以程序是否允许真实执行作为推理结论。",
+        "- **严禁空洞套话**：禁止仅以“M1 未触发”或“D 仅作提醒”作为 `HOLD` 理由——若输出 `HOLD`，必须正面说明本次新增事实为何尚未实质推翻 `[C1..]`（或原承担依据仍合理）及后续观察事项。",
+        live_revoke_req,
         "- 若存在实质数据冲突，或关键流向/盘口/路径采样不可核验而实质阻塞判断，应输出 `UNKNOWN` 并指明阻塞项。",
         "- 严禁重新选择 Put/Call 或改边（不得输出 Accept / Put、Accept / Call 或建议切换方向），严禁推翻已触发的 `CONDITION_TRIGGERED`。",
-        "- 回复末尾必须附 `<HOLD_REVIEW_JSON>{\"verdict\": \"HOLD|REVOKE|UNKNOWN\", \"affected_conditions\": [\"M1\", \"C1\"], \"public_reply\": \"...\", \"key_facts\": [...]}</HOLD_REVIEW_JSON>`。",
+        f"- 回复末尾必须附 `<HOLD_REVIEW_JSON>{{\"verdict\": \"HOLD|REVOKE|UNKNOWN\", \"affected_conditions\": [\"M1\", \"C1\"], \"public_reply\": \"...\", \"key_facts\": {key_facts_hint}}}</HOLD_REVIEW_JSON>`。",
     ])
     return "\n".join(lines) + "\n"
+
+
+def evaluate_live_discretionary_revoke_gate(
+    *,
+    parsed: Mapping[str, Any],
+    frozen_condition: Mapping[str, Any],
+    entry_basis: Mapping[str, Any] | None,
+    auth_context: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Program-owned authorization evaluator for live REVOKE decisions (zero trust in model fields)."""
+    basis = dict(entry_basis) if isinstance(entry_basis, Mapping) else build_entry_decision_basis(
+        initial_decision={},
+        frozen_condition=frozen_condition,
+    )
+    c_map = basis.get("C") if isinstance(basis.get("C"), Mapping) else {}
+    affected = [str(x).strip() for x in (parsed.get("affected_conditions") or ()) if str(x).strip()]
+    unmapped = [str(x).strip() for x in (parsed.get("unmapped_condition_ids") or ()) if str(x).strip()]
+
+    valid_c_ids: list[str] = []
+    for cid in affected:
+        if cid in c_map and cid.upper().startswith("C"):
+            c_txt = str(c_map.get(cid) or "").strip()
+            if c_txt and c_txt != "NOT_RECORDED":
+                valid_c_ids.append(cid)
+
+    base_meta = {
+        "version": "live_revoke_auth@1",
+        "review_id": auth_context.get("review_id"),
+        "dossier_id": auth_context.get("dossier_id"),
+        "hand_id": auth_context.get("hand_id"),
+        "p5_episode_id": auth_context.get("p5_episode_id"),
+        "exec_episode_id": auth_context.get("exec_episode_id"),
+        "input_sha256": auth_context.get("input_sha256"),
+        "condition_sha256": auth_context.get("condition_sha256"),
+        "auth_context_ref": auth_context.get("auth_context_ref"),
+        "evidence_cutoff_ms": _int(auth_context.get("evidence_cutoff_ms")),
+        "requested_at_ms": _int(auth_context.get("requested_at_ms")),
+    }
+
+    if bool(auth_context.get("program_triggered")) or bool(parsed.get("program_triggered")):
+        return {
+            **base_meta,
+            "authorized": True,
+            "path": "MECHANICAL_M1",
+            "scope": "MECHANICAL_M1",
+            "protocol_status": "ALIGNED",
+            "discretionary_revoke_attribution": "NOT_APPLICABLE",
+            "deny_reasons": [],
+            "notes": [],
+        }
+
+    scope = str(auth_context.get("position_scope") or "LIVE_UNKNOWN_SCOPE")
+    touch_eval = auth_context.get("touch_evaluation") if isinstance(auth_context.get("touch_evaluation"), Mapping) else {}
+    es_anchor = auth_context.get("es_fill_anchor") if isinstance(auth_context.get("es_fill_anchor"), Mapping) else {}
+    manifest = auth_context.get("evidence_manifest") if isinstance(auth_context.get("evidence_manifest"), Mapping) else {}
+    cutoff_ms = _int(auth_context.get("evidence_cutoff_ms"))
+    touch_status = str(touch_eval.get("status") or "UNKNOWN")
+
+    if scope in {"PRE_ENTRY_NO_ES", "PRE_ES_CONFIRMED", "PRE_ES_INFLIGHT"}:
+        deny_reasons: list[str] = []
+        if auth_context.get("recovery_valid") is False:
+            deny_reasons.append(str(auth_context.get("recovery_error") or "auth_context_unrecoverable_on_recovery"))
+        if unmapped:
+            deny_reasons.append("unmapped_condition_id")
+        if not valid_c_ids:
+            deny_reasons.append("valid_frozen_c_required")
+        if not deny_reasons and isinstance(manifest.get("evidence_refs"), Sequence) and isinstance(parsed.get("key_facts"), Mapping):
+            kf = parsed["key_facts"]
+            ev_index = {
+                str(item.get("id")): item
+                for item in (manifest.get("evidence_refs") or ())
+                if isinstance(item, Mapping) and item.get("id")
+            }
+            new_refs = kf.get("new_refs")
+            if isinstance(new_refs, list) and new_refs:
+                for ref in new_refs:
+                    item = ev_index.get(str(ref))
+                    if item is None or item.get("qualified") is not True or item.get("usable_for_revoke_new_ref") is not True:
+                        deny_reasons.append(f"invalid_or_unqualified_new_ref:{ref}")
+                        break
+        if not deny_reasons:
+            return {
+                **base_meta,
+                "authorized": True,
+                "path": "PRE_ES_ENTRY",
+                "scope": "PRE_ES_ENTRY",
+                "c_ids": valid_c_ids,
+                "protocol_status": "DISCRETIONARY_REVOKE",
+                "discretionary_revoke_attribution": "VERIFIED",
+                "deny_reasons": [],
+                "notes": ["模型在确认尚无真实 ES 短腿成交前依据有效 C 条件撤销入场（PRE_ES_ENTRY）。"],
+            }
+        return {
+            **base_meta,
+            "authorized": False,
+            "path": "PRE_ES_ENTRY",
+            "scope": scope,
+            "c_ids": valid_c_ids,
+            "protocol_status": "DISCRETIONARY_REVOKE_UNVERIFIED",
+            "discretionary_revoke_attribution": "UNVERIFIED",
+            "deny_reasons": deny_reasons,
+            "notes": [f"未建仓实盘 REVOKE 未获授权（{'、'.join(deny_reasons)}）；保留原答，禁止提升为持仓退出授权。"],
+        }
+
+    deny_reasons = []
+    if auth_context.get("recovery_valid") is False:
+        deny_reasons.append(str(auth_context.get("recovery_error") or "auth_context_unrecoverable_on_recovery"))
+    if scope != "POST_ES_POSITION" or es_anchor.get("status") != "CONFIRMED" or not (_int(es_anchor.get("first_es_fill_at_ms")) or 0) > 0:
+        deny_reasons.append("es_fill_anchor_unknown_or_invalid")
+    if not auth_context.get("exec_episode_id"):
+        deny_reasons.append("missing_exec_episode_id")
+
+    witness = touch_eval.get("witness_point") if isinstance(touch_eval.get("witness_point"), Mapping) else None
+    witness_valid = (
+        touch_status == "CONFIRMED_TOUCHED"
+        and isinstance(witness, Mapping)
+        and (_int(witness.get("timestamp_ms")) or 0) > 0
+        and (_num(witness.get("price_usd")) or 0) > 0
+    )
+    if not witness_valid:
+        if touch_status == "NOT_OBSERVED_SUFFICIENT_COVERAGE":
+            deny_reasons.append("post_es_touch_not_observed_sufficient_coverage")
+        else:
+            deny_reasons.append("post_es_touch_unknown")
+
+    if unmapped:
+        deny_reasons.append("unmapped_condition_id")
+    if not valid_c_ids:
+        deny_reasons.append("valid_frozen_c_required")
+
+    kf = parsed.get("key_facts")
+    ev_index = {
+        str(item.get("id")): item
+        for item in (manifest.get("evidence_refs") or ())
+        if isinstance(item, Mapping) and item.get("id")
+    }
+    cnt_index = {
+        str(item.get("id")): item
+        for item in (manifest.get("counter_refs") or ())
+        if isinstance(item, Mapping) and item.get("id")
+    }
+
+    accepted_new_refs: list[str] = []
+    accepted_counter_refs: list[str] = []
+    if not isinstance(kf, Mapping):
+        deny_reasons.append("key_facts_contract_not_met")
+    else:
+        raw_new = kf.get("new_refs")
+        raw_cnt = kf.get("counter_refs")
+        if (
+            not isinstance(raw_new, list)
+            or not raw_new
+            or not all(isinstance(x, str) and x.strip() for x in raw_new)
+            or not isinstance(raw_cnt, list)
+            or not all(isinstance(x, str) and x.strip() for x in raw_cnt)
+        ):
+            deny_reasons.append("key_facts_contract_not_met")
+        else:
+            new_refs = [x.strip() for x in raw_new]
+            counter_refs = [x.strip() for x in raw_cnt]
+            has_real_new_delta = False
+            for ref in new_refs:
+                item = ev_index.get(ref)
+                if item is None:
+                    deny_reasons.append(f"unknown_new_ref:{ref}")
+                    continue
+                obs_t = _int(item.get("observed_at_ms"))
+                avail_t = _int(item.get("available_at_ms"))
+                if cutoff_ms is not None:
+                    if (obs_t is not None and obs_t > cutoff_ms) or (avail_t is not None and avail_t > cutoff_ms):
+                        deny_reasons.append(f"future_new_ref:{ref}")
+                        continue
+                if item.get("qualified") is not True or item.get("usable_for_revoke_new_ref") is not True:
+                    deny_reasons.append(f"unqualified_new_ref:{ref}")
+                    continue
+                accepted_new_refs.append(ref)
+                if item.get("is_new_info") is True:
+                    has_real_new_delta = True
+            if new_refs and not has_real_new_delta:
+                deny_reasons.append("no_new_info_delta_in_new_refs")
+
+            for cref in counter_refs:
+                if cref not in cnt_index:
+                    deny_reasons.append(f"unknown_counter_ref:{cref}")
+                else:
+                    accepted_counter_refs.append(cref)
+            if cnt_index and not counter_refs:
+                deny_reasons.append("missing_required_counter_refs")
+
+    # Deduplicate deny reasons in deterministic order
+    dedup_reasons = list(dict.fromkeys(deny_reasons))
+    authorized = not dedup_reasons
+    if authorized:
+        notes = [
+            f"实盘自主 REVOKE 通过程序门控：已证实 ES 后触边（{_utc(witness.get('timestamp_ms'))} @ {_fmt_num(witness.get('price_usd'), 2, ' USD')}）、有效 C 归因（{', '.join(valid_c_ids)}）及合格引用契约（new_refs={accepted_new_refs}）。"
+        ]
+    else:
+        if touch_status == "NOT_OBSERVED_SUFFICIENT_COVERAGE":
+            touch_note = "在充分有效分钟采样覆盖中未观察到 ES 成交后触边（仅指已观测采样，不代表连续盘中从未触边）"
+        elif touch_status == "CONFIRMED_TOUCHED":
+            touch_note = "已证实 ES 成交后触边，但其余证据/C 归因契约未通过"
+        else:
+            touch_note = "ES 成交锚点或有效路径覆盖状态未知（UNKNOWN），且无可靠触边见证"
+        notes = [
+            f"实盘自主 REVOKE 未获执行授权（{'、'.join(dedup_reasons)}）；{touch_note}。保留模型原答，不撤 TP、不发退出、继续复核。"
+        ]
+
+    return {
+        **base_meta,
+        "authorized": authorized,
+        "path": "POST_ES_DISCRETIONARY",
+        "scope": "POST_ES_POSITION" if authorized else scope,
+        "es_fill_at_ms": _int(es_anchor.get("first_es_fill_at_ms")),
+        "touch_status": touch_status,
+        "touch_witness": dict(witness) if isinstance(witness, Mapping) else None,
+        "c_ids": valid_c_ids,
+        "new_refs": accepted_new_refs,
+        "counter_refs": accepted_counter_refs,
+        "protocol_status": "DISCRETIONARY_REVOKE" if authorized else "DISCRETIONARY_REVOKE_UNVERIFIED",
+        "discretionary_revoke_attribution": "VERIFIED" if authorized else "UNVERIFIED",
+        "deny_reasons": dedup_reasons,
+        "notes": notes,
+    }
 
 
 def parse_hold_review_response(
@@ -3708,6 +4110,7 @@ def parse_hold_review_response(
     program_triggered: bool = False,
     mechanical_state: str | None = None,
     valid_condition_ids: Sequence[str] | None = None,
+    live_auth_context: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Parse HOLD/REVOKE/UNKNOWN verdict + structured JSON, separating mechanical vs AI states."""
     if not isinstance(raw_text, str) or not raw_text.strip():
@@ -3739,8 +4142,8 @@ def parse_hold_review_response(
     if "key_facts" not in payload or not isinstance(payload.get("key_facts"), (list, Mapping)):
         raise ValueError("key_facts must be a list or mapping")
 
+    derived = build_entry_decision_basis(initial_decision={}, frozen_condition=frozen_condition)
     if valid_condition_ids is None:
-        derived = build_entry_decision_basis(initial_decision={}, frozen_condition=frozen_condition)
         allowed_ids = set(derived.get("valid_condition_ids") or ())
     else:
         allowed_ids = {str(x).strip() for x in valid_condition_ids if str(x).strip()}
@@ -3753,6 +4156,7 @@ def parse_hold_review_response(
     mech_state = mechanical_state or ("TRIGGERED" if program_triggered else "INTACT")
     notes: list[str] = []
     discretionary_revoke_attribution = "NOT_APPLICABLE"
+    revoke_authorization: dict[str, Any] | None = None
     if program_triggered:
         if payload.get("program_triggered") is False or _has_untriggered_claim(public_text, public_reply):
             raise ValueError("cannot_overturn_program_triggered")
@@ -3762,8 +4166,49 @@ def parse_hold_review_response(
             notes.append("模型输出 HOLD，但与已触发的程序冻结破坏规则冲突（标记 CONFLICT_WITH_FROZEN_INVALIDATION）。")
         else:
             protocol_status = "ALIGNED"
+            if (
+                verdict == "REVOKE"
+                and isinstance(live_auth_context, Mapping)
+                and live_auth_context.get("live_gate_enforced") is True
+            ):
+                revoke_authorization = evaluate_live_discretionary_revoke_gate(
+                    parsed={
+                        "verdict": verdict,
+                        "affected_conditions": cleaned_affected,
+                        "mapped_condition_ids": mapped_ids,
+                        "unmapped_condition_ids": unmapped_ids,
+                        "key_facts": payload["key_facts"],
+                        "program_triggered": True,
+                    },
+                    frozen_condition=frozen_condition,
+                    entry_basis=derived,
+                    auth_context=live_auth_context,
+                )
     elif verdict == "REVOKE":
-        if discretionary_mapped_ids:
+        if isinstance(live_auth_context, Mapping) and live_auth_context.get("live_gate_enforced") is True:
+            revoke_authorization = evaluate_live_discretionary_revoke_gate(
+                parsed={
+                    "verdict": verdict,
+                    "affected_conditions": cleaned_affected,
+                    "mapped_condition_ids": mapped_ids,
+                    "unmapped_condition_ids": unmapped_ids,
+                    "key_facts": payload["key_facts"],
+                    "program_triggered": False,
+                },
+                frozen_condition=frozen_condition,
+                entry_basis=derived,
+                auth_context=live_auth_context,
+            )
+            protocol_status = str(revoke_authorization["protocol_status"])
+            discretionary_revoke_attribution = str(revoke_authorization["discretionary_revoke_attribution"])
+            notes.extend(revoke_authorization.get("notes") or ())
+            if not cleaned_affected:
+                mapping_status = "EMPTY_CONDITION_IDS"
+            elif unmapped_ids:
+                mapping_status = "UNMAPPED_CONDITION_ID"
+            elif not revoke_authorization.get("c_ids"):
+                mapping_status = "NON_DISCRETIONARY_BASIS_ONLY"
+        elif discretionary_mapped_ids:
             protocol_status = "DISCRETIONARY_REVOKE"
             discretionary_revoke_attribution = "VERIFIED"
             notes.append("模型依据新增反证主动建议影子撤销，程序没有确认机械触发（DISCRETIONARY_REVOKE）。")
@@ -3780,7 +4225,7 @@ def parse_hold_review_response(
     else:
         protocol_status = "ALIGNED"
 
-    return {
+    out = {
         "verdict": verdict,
         "ai_management_verdict": verdict,
         "mechanical_condition_state": mech_state,
@@ -3797,3 +4242,6 @@ def parse_hold_review_response(
         "program_triggered": bool(program_triggered),
         "notes": notes,
     }
+    if revoke_authorization is not None:
+        out["revoke_authorization"] = revoke_authorization
+    return out

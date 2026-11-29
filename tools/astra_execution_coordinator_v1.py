@@ -66,6 +66,7 @@ if __package__:
         _book_fresh_ok,
         _entry_capital_and_margin_ok,
         check_new_exposure_permission,
+        classify_p5_revoke_for_episode,
         evaluate_step,
     )
     from .astra_exec_store_v1 import ExecutionStore
@@ -113,6 +114,7 @@ else:
         _book_fresh_ok,
         _entry_capital_and_margin_ok,
         check_new_exposure_permission,
+        classify_p5_revoke_for_episode,
         evaluate_step,
     )
     from astra_exec_store_v1 import ExecutionStore
@@ -1172,18 +1174,105 @@ def _extract_c_decision_ref_btc(
     return None
 
 
-def _is_verified_revoke_event(ev: Mapping[str, Any]) -> bool:
-    rbody = ev.get("body") if isinstance(ev.get("body"), Mapping) else {}
+def _authorize_revoke_event_for_hand(
+    ev: Mapping[str, Any],
+    *,
+    dossier_id: str,
+    hand_id: str,
+    p5_episode_id: str,
+    condition_sha256: str,
+    cond_triggered: bool,
+) -> tuple[bool, str, str, str | None, str | None]:
+    """Positive-only revoke event authorization returning (ok, normalized_action, scope, exec_episode_id, cond_sha)."""
+    rbody = ev.get("body") if isinstance(ev.get("body"), Mapping) else None
     if not isinstance(rbody, Mapping):
-        return False
+        return False, "REVOKE_UNVERIFIED_ATTRIBUTION", "UNVERIFIED", None, None
+
+    proto = str(rbody.get("protocol_status") or "")
+    attrib = str(rbody.get("discretionary_revoke_attribution") or "")
     act_s = str(rbody.get("shadow_action") or "")
-    if act_s not in _VERIFIED_REVOKE_ACTIONS:
-        return False
-    if str(rbody.get("protocol_status") or "") == "DISCRETIONARY_REVOKE_UNVERIFIED":
-        return False
-    if str(rbody.get("discretionary_revoke_attribution") or "") == "UNVERIFIED":
-        return False
-    return True
+    if (
+        proto == "DISCRETIONARY_REVOKE_UNVERIFIED"
+        or attrib == "UNVERIFIED"
+        or act_s == "REVOKE_UNVERIFIED_ATTRIBUTION"
+    ):
+        return False, "REVOKE_UNVERIFIED_ATTRIBUTION", "UNVERIFIED", None, None
+
+    auth = rbody.get("revoke_authorization")
+    if act_s == "REVOKE_ALIGNED":
+        if not cond_triggered:
+            return False, "REVOKE_UNVERIFIED_ATTRIBUTION", "UNVERIFIED", None, None
+        if proto not in {"", "ALIGNED", "REVOKE_VERIFIED"}:
+            return False, "REVOKE_UNVERIFIED_ATTRIBUTION", "UNVERIFIED", None, None
+        if isinstance(auth, Mapping):
+            if (
+                auth.get("authorized") is not True
+                or str(auth.get("path") or "") != "MECHANICAL_M1"
+                or (auth.get("dossier_id") and str(auth.get("dossier_id")) != str(dossier_id))
+                or (auth.get("hand_id") and str(auth.get("hand_id")) != str(hand_id))
+                or (auth.get("p5_episode_id") and str(auth.get("p5_episode_id")) != str(p5_episode_id))
+                or (auth.get("review_id") and str(auth.get("review_id")) != str(rbody.get("review_id") or ""))
+            ):
+                return False, "REVOKE_UNVERIFIED_ATTRIBUTION", "UNVERIFIED", None, None
+        return True, "REVOKE_ALIGNED", "MECHANICAL_M1", None, (condition_sha256 or None)
+
+    if act_s == "REVOKE_DISCRETIONARY":
+        if proto != "DISCRETIONARY_REVOKE" or attrib != "VERIFIED":
+            return False, "REVOKE_UNVERIFIED_ATTRIBUTION", "UNVERIFIED", None, None
+        if not isinstance(auth, Mapping):
+            return False, "REVOKE_UNVERIFIED_ATTRIBUTION", "UNVERIFIED", None, None
+        if (
+            auth.get("version") != "live_revoke_auth@1"
+            or auth.get("authorized") is not True
+            or not dossier_id
+            or not hand_id
+            or not p5_episode_id
+            or str(auth.get("dossier_id") or "") != str(dossier_id)
+            or str(auth.get("hand_id") or "") != str(hand_id)
+            or str(auth.get("p5_episode_id") or "") != str(p5_episode_id)
+        ):
+            return False, "REVOKE_UNVERIFIED_ATTRIBUTION", "UNVERIFIED", None, None
+        rev_id = str(rbody.get("review_id") or "")
+        in_sha = str(rbody.get("input_sha256") or "")
+        auth_csha = str(auth.get("condition_sha256") or "")
+        if (
+            not rev_id
+            or str(auth.get("review_id") or "") != rev_id
+            or not in_sha
+            or str(auth.get("input_sha256") or "") != in_sha
+            or not auth_csha
+            or (condition_sha256 and auth_csha != str(condition_sha256))
+        ):
+            return False, "REVOKE_UNVERIFIED_ATTRIBUTION", "UNVERIFIED", None, None
+        c_ids = auth.get("c_ids")
+        ctx_ref = auth.get("auth_context_ref")
+        if not isinstance(c_ids, list) or not c_ids or not isinstance(ctx_ref, str) or not ctx_ref.strip():
+            return False, "REVOKE_UNVERIFIED_ATTRIBUTION", "UNVERIFIED", None, None
+        scope = str(auth.get("scope") or "")
+        path = str(auth.get("path") or "")
+        exec_ep = str(auth.get("exec_episode_id") or "").strip() or None
+        if scope == "POST_ES_POSITION" and path == "POST_ES_DISCRETIONARY":
+            tw = auth.get("touch_witness")
+            es_fill_ms = _opt_int_ms(auth.get("es_fill_at_ms"))
+            tw_ts = _opt_int_ms(tw.get("timestamp_ms")) if isinstance(tw, Mapping) else None
+            tw_px = opt_dec(tw.get("price_usd")) if isinstance(tw, Mapping) else None
+            if (
+                auth.get("touch_status") != "CONFIRMED_TOUCHED"
+                or tw_ts is None
+                or tw_ts <= 0
+                or tw_px is None
+                or tw_px <= ZERO
+                or es_fill_ms is None
+                or es_fill_ms <= 0
+                or not exec_ep
+            ):
+                return False, "REVOKE_UNVERIFIED_ATTRIBUTION", "UNVERIFIED", None, None
+            return True, "REVOKE_DISCRETIONARY", "POST_ES_POSITION", exec_ep, auth_csha
+        if scope == "PRE_ES_ENTRY" and path == "PRE_ES_ENTRY":
+            return True, "REVOKE_PRE_ES_ENTRY", "PRE_ES_ENTRY", exec_ep, auth_csha
+        return False, "REVOKE_UNVERIFIED_ATTRIBUTION", "UNVERIFIED", None, None
+
+    return False, "REVOKE_UNVERIFIED_ATTRIBUTION", "UNVERIFIED", None, None
 
 
 def _path_exists_safe(path: Path) -> bool:
@@ -1193,12 +1282,22 @@ def _path_exists_safe(path: Path) -> bool:
         return True
 
 
-def _scan_episode_events(ev_dir: Path | None) -> dict[str, Any]:
+def _scan_episode_events(
+    ev_dir: Path | None,
+    *,
+    dossier_id: str = "",
+    hand_id: str = "",
+    p5_episode_id: str = "",
+    condition_sha256: str = "",
+) -> dict[str, Any]:
     """Scan one episode's events/ directory via os.scandir with per-file & permission isolation (never fails open on EACCES)."""
     revoked = False
     rev_id: str | None = None
     rev_act: str | None = None
     rev_at: int | None = None
+    rev_auth_scope: str | None = None
+    rev_exec_ep_id: str | None = None
+    rev_cond_sha: str | None = None
     unverified_rev_act: str | None = None
     cond_triggered = False
     cond_triggered_at: int | None = None
@@ -1225,8 +1324,7 @@ def _scan_episode_events(ev_dir: Path | None) -> dict[str, Any]:
             read_error = f"events_dir_oserror:{exc}"
             event_paths = []
 
-        rev_candidates: list[tuple[int, str, Mapping[str, Any]]] = []
-        unverified_revs: list[tuple[int, str, Mapping[str, Any]]] = []
+        ai_revoke_rows: list[tuple[int, str, Mapping[str, Any]]] = []
         for p in event_paths:
             try:
                 ev = _read_json_optional(p)
@@ -1245,12 +1343,8 @@ def _scan_episode_events(ev_dir: Path | None) -> dict[str, Any]:
                         ev_ts = _opt_int_ms(ev.get("decided_at_ms"))
                     if ev_ts is None:
                         ev_ts = _opt_int_ms(ev.get("observed_at_ms")) or 0
-                    if _is_verified_revoke_event(ev):
-                        rev_candidates.append((ev_ts, p.name, ev))
-                        latest_valid_review_ts = max(latest_valid_review_ts, ev_ts)
-                    else:
-                        unverified_revs.append((ev_ts, p.name, ev))
-                        latest_valid_review_ts = max(latest_valid_review_ts, ev_ts)
+                    ai_revoke_rows.append((ev_ts, p.name, ev))
+                    latest_valid_review_ts = max(latest_valid_review_ts, ev_ts)
                 elif kind in {"AI_HOLD", "AI_HOLD_UNKNOWN", "HOLD_REVIEW_PASSED"}:
                     ev_ts = (
                         _opt_int_ms(ev.get("recorded_at_ms"))
@@ -1296,27 +1390,50 @@ def _scan_episode_events(ev_dir: Path | None) -> dict[str, Any]:
                 read_error = read_error or f"event_parse_error:{p.name}:{exc}"
                 continue
 
+        rev_candidates: list[tuple[int, str, Mapping[str, Any], str, str, str | None, str | None]] = []
+        unverified_revs: list[tuple[int, str, Mapping[str, Any]]] = []
+        for ev_ts, fname, ev in ai_revoke_rows:
+            ok_auth, norm_act, auth_scope, auth_exec_ep, auth_csha = _authorize_revoke_event_for_hand(
+                ev,
+                dossier_id=dossier_id,
+                hand_id=hand_id,
+                p5_episode_id=p5_episode_id,
+                condition_sha256=condition_sha256,
+                cond_triggered=cond_triggered,
+            )
+            if ok_auth:
+                rev_candidates.append((ev_ts, fname, ev, norm_act, auth_scope, auth_exec_ep, auth_csha))
+            else:
+                unverified_revs.append((ev_ts, fname, ev))
+
         if rev_candidates:
-            _, _, last_rev = max(rev_candidates, key=lambda item: (item[0], item[1]))
+            _, _, last_rev, norm_act, auth_scope, auth_exec_ep, auth_csha = max(
+                rev_candidates, key=lambda item: (item[0], item[1])
+            )
             rbody = last_rev.get("body") if isinstance(last_rev.get("body"), Mapping) else {}
             revoked = True
             rev_id = str(rbody.get("review_id") or "")
-            rev_act = str(rbody.get("shadow_action") or "")
+            rev_act = norm_act
+            rev_auth_scope = auth_scope
+            rev_exec_ep_id = auth_exec_ep
+            rev_cond_sha = auth_csha
             rev_at = _opt_int_ms(last_rev.get("decided_at_ms")) or _opt_int_ms(last_rev.get("recorded_at_ms")) or 0
         elif unverified_revs:
-            _, _, last_u = max(unverified_revs, key=lambda item: (item[0], item[1]))
-            ubody = last_u.get("body") if isinstance(last_u.get("body"), Mapping) else {}
             revoked = True
-            unverified_rev_act = str(ubody.get("shadow_action") or ubody.get("protocol_status") or "UNVERIFIED")
+            unverified_rev_act = "REVOKE_UNVERIFIED_ATTRIBUTION"
+            rev_auth_scope = "UNVERIFIED"
 
     hold_llm_unavail = bool(
-        not (revoked and rev_act in _VERIFIED_REVOKE_ACTIONS) and latest_fail_ts > latest_valid_review_ts
+        not (revoked and rev_act in {"REVOKE_ALIGNED", "REVOKE_DISCRETIONARY"}) and latest_fail_ts > latest_valid_review_ts
     )
     return {
         "revoked": revoked,
         "revoke_review_id": rev_id,
         "revoke_shadow_action": rev_act if rev_act else unverified_rev_act,
         "revoke_at_ms": rev_at,
+        "revoke_auth_scope": rev_auth_scope,
+        "revoke_exec_episode_id": rev_exec_ep_id,
+        "revoke_condition_sha256": rev_cond_sha,
         "condition_triggered": cond_triggered,
         "condition_triggered_at_ms": cond_triggered_at,
         "hold_review_llm_unavailable": hold_llm_unavail,
@@ -1341,13 +1458,22 @@ def _degraded_contract_from_events(
     shadow_terminal_excluded: bool = False,
 ) -> P5DecisionContract:
     try:
-        ev_info = _scan_episode_events(ev_dir)
+        ev_info = _scan_episode_events(
+            ev_dir,
+            dossier_id=dossier_id,
+            hand_id=hand_id,
+            p5_episode_id=p5_episode_id,
+            condition_sha256="",
+        )
     except Exception as exc:
         ev_info = {
             "revoked": False,
             "revoke_review_id": None,
             "revoke_shadow_action": None,
             "revoke_at_ms": None,
+            "revoke_auth_scope": None,
+            "revoke_exec_episode_id": None,
+            "revoke_condition_sha256": None,
             "condition_triggered": False,
             "condition_triggered_at_ms": None,
             "hold_review_llm_unavailable": False,
@@ -1379,6 +1505,9 @@ def _degraded_contract_from_events(
         revoke_review_id=ev_info["revoke_review_id"],
         revoke_shadow_action=ev_info["revoke_shadow_action"],
         revoke_at_ms=ev_info["revoke_at_ms"],
+        revoke_auth_scope=ev_info["revoke_auth_scope"],
+        revoke_exec_episode_id=ev_info["revoke_exec_episode_id"],
+        revoke_condition_sha256=ev_info["revoke_condition_sha256"],
         condition_triggered=bool(ev_info["condition_triggered"]),
         condition_triggered_at_ms=ev_info["condition_triggered_at_ms"],
         hold_review_llm_unavailable=bool(ev_info["hold_review_llm_unavailable"]),
@@ -1531,7 +1660,13 @@ def _parse_single_hand_contract(
     c_ref = _extract_c_decision_ref_btc(link=link, cond=cond, hand_dir=hand_dir, side=side)
     p5_ep_id = ep_dir.name
 
-    ev_info = _scan_episode_events(ep_dir / "events")
+    ev_info = _scan_episode_events(
+        ep_dir / "events",
+        dossier_id=dossier_dir.name,
+        hand_id=hand_dir.name,
+        p5_episode_id=p5_ep_id,
+        condition_sha256=cond_sha,
+    )
     expected_chash = compute_contract_hash(
         dossier_id=dossier_dir.name,
         hand_id=hand_dir.name,
@@ -1591,6 +1726,9 @@ def _parse_single_hand_contract(
         revoke_review_id=ev_info["revoke_review_id"],
         revoke_shadow_action=ev_info["revoke_shadow_action"],
         revoke_at_ms=ev_info["revoke_at_ms"],
+        revoke_auth_scope=ev_info["revoke_auth_scope"],
+        revoke_exec_episode_id=ev_info["revoke_exec_episode_id"],
+        revoke_condition_sha256=ev_info["revoke_condition_sha256"],
         condition_triggered=bool(ev_info["condition_triggered"]),
         condition_triggered_at_ms=ev_info["condition_triggered_at_ms"],
         hold_review_llm_unavailable=bool(ev_info["hold_review_llm_unavailable"]),
@@ -2311,11 +2449,6 @@ class ExecutionCoordinator:
                     if self.dossier_root is not None
                     else None
                 )
-                verified_revoke_now = bool(
-                    p5c_send is not None
-                    and p5c_send.revoked
-                    and p5c_send.revoke_shadow_action in _VERIFIED_REVOKE_ACTIONS
-                )
 
                 cmds_cur = self.store.get_commands(ep_id)
                 short_pos = ZERO
@@ -2336,6 +2469,17 @@ class ExecutionCoordinator:
                 pending_lx = sum((c.reserved_remaining for c in cmds_cur if c.purpose == "LX" and c.is_open_or_unknown), ZERO)
                 avail_prot = max(ZERO, prot_pos - pending_lx)
                 res_short = short_qty + pending_es
+                has_es_exp_send = bool(
+                    ep_cur.matched_qty_btc > ZERO
+                    or short_qty > ZERO
+                    or any((c.filled_amount > ZERO or c.is_open_or_unknown) for c in cmds_cur if c.purpose == "ES")
+                )
+                rev_kind_send, _rev_reason_send = classify_p5_revoke_for_episode(
+                    p5c_send,
+                    ep_cur,
+                    has_es_exposure=has_es_exp_send,
+                )
+                verified_revoke_now = (rev_kind_send == "EXIT")
 
                 if purpose in {"EP", "ES"}:
                     perm_send = check_new_exposure_permission(
@@ -3778,7 +3922,17 @@ class ExecutionCoordinator:
             p5_episode_id=active.p5_episode_id,
         )
         if p5c is not None:
-            verified_revoke = bool(p5c.revoked and p5c.revoke_shadow_action in _VERIFIED_REVOKE_ACTIONS)
+            active_cmds = self.store.get_commands(active.episode_id)
+            has_es_exp_poll = bool(
+                active.matched_qty_btc > ZERO
+                or any((c.filled_amount > ZERO or c.is_open_or_unknown) for c in active_cmds if c.purpose == "ES")
+            )
+            rev_kind_poll, _ = classify_p5_revoke_for_episode(
+                p5c,
+                active,
+                has_es_exposure=has_es_exp_poll,
+            )
+            verified_revoke = (rev_kind_poll == "EXIT")
             if (verified_revoke and not active.exit_latched) or (
                 (p5c.condition_triggered or p5c.revoked or not p5c.facts_readable)
                 and not active.entry_closed
