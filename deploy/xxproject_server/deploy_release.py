@@ -76,6 +76,7 @@ MANAGED_TIMERS = (
     "astra-player-prewarm.timer",
     "astra-player-settle.timer",
     "astra-player-sync.timer",
+    "astra-player-check.timer",
     "astra-research-archive.timer",
     "signal-audit-materialize.timer",
 )
@@ -889,6 +890,99 @@ def _sync_managed_timers(installed_units: list[str], release_dir: Path, *, prefi
     return synced
 
 
+PLAYER_CHECK_UNITS = ("astra-player-check.timer", "astra-player-check.service")
+
+
+@contextmanager
+def _fenced_player_check_switch(release_dir, prefix, *, apply_units, no_systemd, restart_services):
+    """Quiesce both player lanes and restore the prior schedule if the switch fails."""
+    installed = prefix / "etc" / "systemd" / "system"
+    target = release_dir / "deploy" / "xxproject_server" / "systemd_units_unified"
+    timer, service = PLAYER_CHECK_UNITS
+    if not _is_system_root(prefix) or not ((installed / timer).is_file() or (target / timer).is_file()):
+        yield []
+        return
+    if not apply_units or no_systemd or not restart_services:
+        raise RuntimeError("PLAYER_CHECK_SWITCH_REQUIRES_SYSTEMD_RESTART")
+
+    timers = ("astra-player-sync.timer", timer)
+    workers = ("astra-player-sync.service", service)
+    old_timers = [name for name in timers if (installed / name).is_file()]
+    old_workers = [name for name in workers if (installed / name).is_file()]
+    active = [name for name in old_timers if subprocess.run(
+        ["systemctl", "is-active", "--quiet", name], check=False).returncode == 0]
+    enabled = {name for name in old_timers if subprocess.run(
+        ["systemctl", "is-enabled", "--quiet", name], check=False).returncode == 0}
+    unit_files = [installed / name for name in (*timers, *workers)]
+    drop_ins = [p for name in (*timers, *workers) for p in (installed / f"{name}.d").glob("*") if p.is_file()]
+    saved = {p: (p.read_bytes(), p.stat().st_mode & 0o777) for p in (*unit_files, *drop_ins) if p.is_file()}
+
+    app_root = _app_root(prefix)
+    pointers = _read_pointers(app_root)
+    old_slots = {slot: _resolve_active_release_dir(app_root, slot) for slot in ("current", "previous")}
+    stopped = False
+    try:
+        for units in (old_timers, old_workers):
+            if units:
+                subprocess.run(["systemctl", "stop", *units], check=True)
+        stopped = True
+        yield [name for name in timers if (target / name).is_file()]
+    except BaseException:
+        if stopped:
+            # Prevent any partially re-armed target timer from starting its worker during restoration.
+            started = [name for name in timers if subprocess.run(
+                ["systemctl", "is-active", "--quiet", name], check=False).returncode == 0]
+            if started:
+                subprocess.run(["systemctl", "stop", *started], check=True)
+                installed_workers = [name for name in workers if (installed / name).is_file()]
+                if installed_workers:
+                    subprocess.run(["systemctl", "stop", *installed_workers], check=True)
+            for slot, old in old_slots.items():
+                link = app_root / slot
+                if old is None:
+                    if link.is_symlink():
+                        link.unlink()
+                    continue
+                if link.resolve() == old.resolve():
+                    continue
+                copied_manifest = link / "RELEASE_MANIFEST.json"
+                if os.name == "nt" and copied_manifest.is_file():
+                    copied_release = json.loads(copied_manifest.read_text(encoding="utf-8")).get("release_id")
+                    if copied_release == old.name:
+                        continue
+                _switch_link(link, old)
+
+            for name in timers:
+                if name not in enabled and subprocess.run(
+                        ["systemctl", "is-enabled", "--quiet", name], check=False).returncode == 0:
+                    subprocess.run(["systemctl", "disable", name], check=True)
+            units_changed = False
+            for path in unit_files:
+                if path not in saved and path.is_file():
+                    path.unlink()
+                    units_changed = True
+            for path, (data, mode) in saved.items():
+                if not path.is_file() or path.read_bytes() != data:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(data)
+                    _chmod_posix(path, mode)
+                    units_changed = True
+            if units_changed:
+                subprocess.run(["systemctl", "daemon-reload"], check=True)
+        if active:
+            subprocess.run(["systemctl", "start", *active], check=True)
+            for name in active:
+                subprocess.run(["systemctl", "is-active", "--quiet", name], check=True)
+        if stopped:
+            for name in old_timers:
+                if name in enabled and subprocess.run(
+                        ["systemctl", "is-enabled", "--quiet", name], check=False).returncode != 0:
+                    subprocess.run(["systemctl", "enable", name], check=True)
+            if _read_pointers(app_root) != pointers:
+                _write_json_atomic(_pointers_path(app_root), pointers)
+        raise
+
+
 def _install_systemd_units(
     release_dir: Path,
     prefix: Path,
@@ -908,6 +1002,13 @@ def _install_systemd_units(
     exec_active = bool(with_execution or (unit_dst_dir / "astra-execution-coordinator.service").exists())
     installed: list[str] = []
     backed_up_dropins: list[str] = []
+    # Rollback to the single-worker release retires only the units introduced for the split.
+    check_timer, _ = PLAYER_CHECK_UNITS
+    if not (unit_src_dir / check_timer).is_file() and (unit_dst_dir / check_timer).is_file():
+        if not no_systemd and _is_system_root(prefix):
+            subprocess.run(["systemctl", "disable", check_timer], check=True)
+        for unit in PLAYER_CHECK_UNITS:
+            (unit_dst_dir / unit).unlink(missing_ok=True)
     for src in sorted(unit_src_dir.iterdir()):
         if src.is_file() and src.suffix in {".service", ".timer"}:
             dropin_dir = unit_dst_dir / f"{src.name}.d"
@@ -1294,39 +1395,45 @@ def cmd_install(
                 shutil.rmtree(stage_dir, ignore_errors=True)
             raise
 
-        pointers = _read_pointers(app_root)
-        old_current_id = pointers.get("current")
-        prev_id = pointers.get("previous")
-        if isinstance(old_current_id, str) and old_current_id and old_current_id != release_id:
-            old_dir = releases_dir / old_current_id
-            if old_dir.is_dir():
-                _switch_link(app_root / "previous", old_dir)
-                prev_id = old_current_id
+        with _fenced_player_check_switch(
+            target_dir, prefix, apply_units=apply_units, no_systemd=no_systemd, restart_services=restart_services
+        ) as player_timers:
+            pointers = _read_pointers(app_root)
+            old_current_id = pointers.get("current")
+            prev_id = pointers.get("previous")
+            if isinstance(old_current_id, str) and old_current_id and old_current_id != release_id:
+                old_dir = releases_dir / old_current_id
+                if old_dir.is_dir():
+                    _switch_link(app_root / "previous", old_dir)
+                    prev_id = old_current_id
 
-        link_mode = _switch_link(app_root / "current", target_dir)
-        _write_json_atomic(_pointers_path(app_root), {"current": release_id, "previous": prev_id})
-        frontend_link = _sync_workbench_frontend_link(prefix, app_root)
+            link_mode = _switch_link(app_root / "current", target_dir)
+            _write_json_atomic(_pointers_path(app_root), {"current": release_id, "previous": prev_id})
+            frontend_link = _sync_workbench_frontend_link(prefix, app_root)
 
-        created_envs = _install_env_examples(target_dir, prefix)
-        units, backed_up_dropins = _install_systemd_units(
-            target_dir,
-            prefix,
-            app_root,
-            release_id,
-            apply_units=apply_units,
-            no_systemd=no_systemd,
-            with_execution=with_execution,
-        )
+            created_envs = _install_env_examples(target_dir, prefix)
+            units, backed_up_dropins = _install_systemd_units(
+                target_dir,
+                prefix,
+                app_root,
+                release_id,
+                apply_units=apply_units,
+                no_systemd=no_systemd,
+                with_execution=with_execution,
+            )
+            # The new unit generation is loaded. Restore the player schedule before restarting other daemons.
+            synced_timers = _sync_managed_timers(player_timers, target_dir, prefix=prefix) if player_timers else []
         if apply_units and not no_systemd:
             _ensure_materialize_bitnami_writable(prefix, with_execution=with_execution)
         restarted_services: list[str] = []
         verified_service_pids: dict[str, int] = {}
-        synced_timers: list[str] = []
         if apply_units and restart_services and not no_systemd and _is_system_root(prefix):
             restarted_services, verified_service_pids = _restart_managed_daemons(
                 app_root, release_id, prefix=prefix, with_execution=with_execution
             )
-            synced_timers = _sync_managed_timers(units, target_dir, prefix=prefix)
+            synced_timers.extend(_sync_managed_timers(
+                [unit for unit in units if unit not in player_timers], target_dir, prefix=prefix
+            ))
         keep_set = {x for x in (release_id, prev_id) if x} | _active_release_ids_in_use(app_root, prefix)
         pruned = _prune_old_releases(app_root, keep_ids=keep_set, keep_count=keep_releases)
 
@@ -1418,31 +1525,37 @@ def cmd_rollback(
         manifest = _verify_release_dir(target_dir)
         _run_import_smoke(target_dir)
 
-        prev_after = cur_id if (cur_id and cur_id != target_id and (app_root / "releases" / cur_id).is_dir()) else None
-        if prev_after:
-            _switch_link(app_root / "previous", app_root / "releases" / prev_after)
-        link_mode = _switch_link(app_root / "current", target_dir)
-        _write_json_atomic(_pointers_path(app_root), {"current": str(target_id), "previous": prev_after})
-        frontend_link = _sync_workbench_frontend_link(prefix, app_root)
-        units, backed_up_dropins = _install_systemd_units(
-            target_dir,
-            prefix,
-            app_root,
-            str(target_id),
-            apply_units=apply_units,
-            no_systemd=no_systemd,
-            with_execution=with_execution,
-        )
+        with _fenced_player_check_switch(
+            target_dir, prefix, apply_units=apply_units, no_systemd=no_systemd, restart_services=restart_services
+        ) as player_timers:
+            prev_after = cur_id if (cur_id and cur_id != target_id and (app_root / "releases" / cur_id).is_dir()) else None
+            if prev_after:
+                _switch_link(app_root / "previous", app_root / "releases" / prev_after)
+            link_mode = _switch_link(app_root / "current", target_dir)
+            _write_json_atomic(_pointers_path(app_root), {"current": str(target_id), "previous": prev_after})
+            frontend_link = _sync_workbench_frontend_link(prefix, app_root)
+            units, backed_up_dropins = _install_systemd_units(
+                target_dir,
+                prefix,
+                app_root,
+                str(target_id),
+                apply_units=apply_units,
+                no_systemd=no_systemd,
+                with_execution=with_execution,
+            )
+            # The new unit generation is loaded. Restore the player schedule before restarting other daemons.
+            synced_timers = _sync_managed_timers(player_timers, target_dir, prefix=prefix) if player_timers else []
         if apply_units and not no_systemd:
             _ensure_materialize_bitnami_writable(prefix, with_execution=with_execution)
         restarted_services: list[str] = []
         verified_service_pids: dict[str, int] = {}
-        synced_timers: list[str] = []
         if apply_units and restart_services and not no_systemd and _is_system_root(prefix):
             restarted_services, verified_service_pids = _restart_managed_daemons(
                 app_root, str(target_id), prefix=prefix, with_execution=with_execution
             )
-            synced_timers = _sync_managed_timers(units, target_dir, prefix=prefix)
+            synced_timers.extend(_sync_managed_timers(
+                [unit for unit in units if unit not in player_timers], target_dir, prefix=prefix
+            ))
 
         receipt = {
             "action": "rollback",

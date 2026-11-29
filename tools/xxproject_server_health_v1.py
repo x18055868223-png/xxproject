@@ -456,6 +456,7 @@ MANAGED_DAEMON_SERVICES = (
 MANAGED_TIMERS = (
     "astra-research-archive.timer",
     "astra-player-sync.timer",
+    "astra-player-check.timer",
     "astra-player-prewarm.timer",
     "astra-player-deal.timer",
     "astra-player-settle.timer",

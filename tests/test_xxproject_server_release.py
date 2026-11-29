@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 from pathlib import Path
 import tarfile
 import time
@@ -113,7 +114,7 @@ def test_install_upgrade_rollback_preserves_state_and_secrets(tmp_path: Path):
     assert "astra-player-deal.service" in inst1["installed_units"]
     assert "signal-audit-materialize.service" in inst1["installed_units"]
     assert "signal-audit-materialize.timer" in inst1["installed_units"]
-    assert len(inst1["installed_units"]) == 21
+    assert len(inst1["installed_units"]) == 23
     ver1 = deployer.cmd_verify(prefix)
     assert ver1["ok"] is True
     assert ver1["release_id"] == r1["release_id"]
@@ -1284,3 +1285,150 @@ def test_health_live_mode_and_deploy_timers_for_astra_player_settle(
 
 
 
+
+
+
+def test_player_check_units_install_upgrade_restart_and_rollback(tmp_path, monkeypatch):
+    builder = _load_script("xxproject_split_build", BUILD_SCRIPT)
+    deployer = _load_script("xxproject_split_lifecycle", DEPLOY_SCRIPT)
+    prefix = tmp_path / "root"
+    units_dir = prefix / "etc" / "systemd" / "system"
+    old, new = tmp_path / "old.tar.gz", tmp_path / "new.tar.gz"
+    base = "deploy/xxproject_server/systemd_units_unified/"
+    collect_entries = builder._collect_entries
+
+    def collect_single_worker(root):
+        files, transformations, versions = collect_entries(root)
+        for name in deployer.PLAYER_CHECK_UNITS:
+            del files[base + name]
+        name = base + "astra-player-sync.service"
+        files[name] = files[name].replace(b"Environment=ASTRA_PLAYER_SEPARATE_M1_CHECKS=1\n", b"")
+        files[name] = files[name].replace(b" --review", b" --check-due --review")
+        return files, transformations, versions
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builder, "_collect_entries", collect_single_worker)
+        before = builder.build_release(ROOT, old, source_commit="a" * 40, allow_dirty=True)["release_id"]
+    after = builder.build_release(ROOT, new, source_commit="b" * 40, allow_dirty=True)["release_id"]
+    active, enabled = set(), set()
+    calls = []
+    sync, check = "astra-player-sync.timer", "astra-player-check.timer"
+    player_timers = {sync, check}
+    inject = {"stop": False, "restart": False, "pointer": False, "reload": False, "after_start": False}
+    switch_link = deployer._switch_link
+    install_units = deployer._install_systemd_units
+
+    def fail_current_pointer(path, target):
+        if inject["pointer"] and path.name == "current":
+            raise OSError("switch current failed")
+        return switch_link(path, target)
+
+    def stage_units(*args, **kwargs):
+        result = install_units(*args, **kwargs)
+        if deployer.os.name == "nt" and not kwargs["no_systemd"]:
+            systemctl(["systemctl", "daemon-reload"], check=True)
+        return result
+
+    def systemctl(args, **kw):
+        calls.append(args[1:])
+        assert args[0] == "systemctl"
+        action, unit = args[1], args[-1]
+        if action == "start":
+            active.update(args[2:])
+        elif action == "stop":
+            active.difference_update(args[2:])
+            if any(name.endswith(".service") and (inject["stop"] or not (units_dir / name).is_file())
+                   for name in args[2:]):
+                raise subprocess.CalledProcessError(1, args)
+        elif action == "enable":
+            enabled.add(unit)
+        elif action == "disable":
+            enabled.discard(unit)
+        elif action == "daemon-reload" and inject["reload"]:
+            inject["reload"] = False
+            raise subprocess.CalledProcessError(1, args)
+        if action == "is-active" and unit == sync and sync in active and inject["after_start"] and "--quiet" not in args:
+            assert not (units_dir / check).exists()
+            inject["after_start"] = False
+            raise KeyboardInterrupt
+        rc = int((action == "is-active" and unit not in active) or (action == "is-enabled" and unit not in enabled))
+        if rc and kw.get("check"):
+            raise subprocess.CalledProcessError(rc, args)
+        return subprocess.CompletedProcess(args, rc, stdout="active" if unit in active else "inactive")
+
+    def restart(*_a, **_kw):
+        if (units_dir / check).exists():
+            assert active & player_timers == {sync, check}
+        if inject["restart"]:
+            assert active & player_timers == ({sync, check} if (units_dir / check).exists() else {sync})
+            raise RuntimeError("daemon restart failed")
+        return [], {}
+
+    monkeypatch.setattr(deployer, "_is_system_root", lambda _: True)
+    monkeypatch.setattr(deployer, "_validate_systemd_prereqs", lambda *_a, **_kw: None)
+    monkeypatch.setattr(deployer, "_check_execution_deploy_safety", lambda *_a, **_kw: {})
+    monkeypatch.setattr(deployer, "_ensure_materialize_bitnami_writable", lambda *_a, **_kw: None)
+    monkeypatch.setattr(deployer, "_run_import_smoke", lambda _root: None)
+    monkeypatch.setattr(deployer, "_restart_managed_daemons", restart)
+    monkeypatch.setattr(deployer, "_switch_link", fail_current_pointer)
+    monkeypatch.setattr(deployer, "_install_systemd_units", stage_units)
+    monkeypatch.setattr(deployer, "subprocess", type("Systemd", (), {
+        "run": staticmethod(systemctl), "CalledProcessError": subprocess.CalledProcessError,
+    }))
+    flags = dict(apply_units=True, now_ms=1795687200000)
+    deployer.cmd_install(old, prefix, strict_clean=False, **flags)
+    assert active & player_timers == {sync}
+    with pytest.raises(RuntimeError, match="PLAYER_CHECK_SWITCH_REQUIRES_SYSTEMD_RESTART"):
+        deployer.cmd_install(new, prefix, restart_services=False, strict_clean=False, **flags)
+    assert deployer.cmd_status(prefix)["current"] == before and active & player_timers == {sync}
+    inject["stop"] = True
+    with pytest.raises(subprocess.CalledProcessError):
+        deployer.cmd_install(new, prefix, strict_clean=False, **flags)
+    assert deployer.cmd_status(prefix)["current"] == before and active & player_timers == {sync}
+    inject["stop"] = False
+    inject["pointer"] = True
+    first_pointer_failure = len(calls)
+    with pytest.raises(OSError, match="switch current failed"):
+        deployer.cmd_install(new, prefix, strict_clean=False, **flags)
+    assert ["daemon-reload"] not in calls[first_pointer_failure:]
+    inject["pointer"] = False
+    assert deployer.cmd_status(prefix)["current"] == before
+    assert active & player_timers == enabled & player_timers == {sync}
+    assert "--check-due --review" in (units_dir / "astra-player-sync.service").read_text()
+
+    inject["restart"] = True
+    with pytest.raises(RuntimeError, match="daemon restart failed"):
+        deployer.cmd_install(new, prefix, strict_clean=False, **flags)
+    assert deployer.cmd_status(prefix)["current"] == after and active & player_timers == {sync, check}
+    assert [x for x in calls if x == ["start", check]] == [["start", check]]
+    inject["restart"] = False
+    deployer.cmd_install(new, prefix, strict_clean=False, **flags)
+    assert active & player_timers == enabled & player_timers == {sync, check}
+
+    with pytest.raises(RuntimeError, match="PLAYER_CHECK_SWITCH_REQUIRES_SYSTEMD_RESTART"):
+        deployer.cmd_rollback(prefix, to_release=before, now_ms=flags["now_ms"])
+    assert deployer.cmd_status(prefix)["current"] == after and active & player_timers == {sync, check}
+    inject["reload"] = True
+    with pytest.raises(subprocess.CalledProcessError):
+        deployer.cmd_rollback(prefix, to_release=before, **flags)
+    assert deployer.cmd_status(prefix)["current"] == after
+    assert active & player_timers == enabled & player_timers == {sync, check}
+    assert all((units_dir / unit).is_file() for unit in deployer.PLAYER_CHECK_UNITS)
+    assert "ASTRA_PLAYER_SEPARATE_M1_CHECKS=1" in (units_dir / "astra-player-sync.service").read_text()
+    inject["after_start"] = True
+    with pytest.raises(KeyboardInterrupt):
+        deployer.cmd_rollback(prefix, to_release=before, **flags)
+    assert deployer.cmd_status(prefix)["current"] == after
+    assert active & player_timers == enabled & player_timers == {sync, check}
+    assert all((units_dir / unit).is_file() for unit in deployer.PLAYER_CHECK_UNITS)
+
+    inject["restart"] = True
+    with pytest.raises(RuntimeError, match="daemon restart failed"):
+        deployer.cmd_rollback(prefix, to_release=before, **flags)
+    assert deployer.cmd_status(prefix)["current"] == before
+    assert active & player_timers == enabled & player_timers == {sync}
+    assert all(not (units_dir / unit).exists() for unit in deployer.PLAYER_CHECK_UNITS)
+    assert ["stop", "astra-player-sync.service", "astra-player-check.service"] in calls
+    assert ["disable", check] in calls
+    assert "--check-due --review" in (units_dir / "astra-player-sync.service").read_text()
+    assert not any(x[:1] == ["start"] and any(u.endswith(".service") for u in x[1:]) for x in calls)

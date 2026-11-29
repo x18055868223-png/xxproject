@@ -1279,9 +1279,9 @@ def _episode_ard_state(frozen, episode, archive_root, index_path, tick, *, entry
 
 
 def _run_due_checks(d, episode, at, *, index_path=None, check_due=False, archive_root=None,
-                    series_rows=None, latest_point=None):
+                    series_rows=None, latest_point=None, respect_shadow_exit=True):
     """Run due grid condition checks idempotently without duplicating existing ticks."""
-    if _episode_has_shadow_exit(episode):
+    if respect_shadow_exit and _episode_has_shadow_exit(episode):
         return [], None
     if index_path is None and not check_due:
         return None, None
@@ -1298,24 +1298,67 @@ def _run_due_checks(d, episode, at, *, index_path=None, check_due=False, archive
             return [], type(exc).__name__
     clock_cfg = frozen['check_clock']
     limit = min(at - dossier.MINUTE, frozen['contract']['expiry_ms'] - 1)
-    done_ticks = {
-        ev.get('observed_at_ms')
-        for p in (episode / 'events').glob('check_*.json')
-        if (ev := optional(p)) and ev.get('kind') in {'CONDITION_TRIGGERED', 'CONDITION_NOT_TRIGGERED'}
-    }
-    checked_events = []
-    ard_state = None
-    for tick in range(clock_cfg['first_at_ms'], limit + 1, clock_cfg['interval_ms']):
-        if tick in done_ticks:
-            continue
-        ard_state = _episode_ard_state(
-            frozen, episode, archive_root, index_path, tick,
-            series_rows=series_rows, latest_point=latest_point,
-        )
-        ev = d.check(episode, index_path, tick, available=at,
-                     ard=(ard_state['facts'] if frozen.get('ard_basis') and ard_state and ard_state['comparison'].get('same_measure') else None))
-        checked_events.append(dict(event_id=ev['event_id'], kind=ev['kind'], observed_at_ms=ev['observed_at_ms']))
-    return checked_events, None
+    try:
+        # Only check writers share this lock. Review and deal workers use the dossier-root lock.
+        with dossier.writer(episode):
+            if respect_shadow_exit and _episode_has_shadow_exit(episode):
+                return [], None
+            done_ticks = {
+                ev.get('observed_at_ms')
+                for p in (episode / 'events').glob('check_*.json')
+                if (ev := optional(p)) and ev.get('kind') in {'CONDITION_TRIGGERED', 'CONDITION_NOT_TRIGGERED'}
+            }
+            checked_events = []
+            for tick in range(clock_cfg['first_at_ms'], limit + 1, clock_cfg['interval_ms']):
+                if tick in done_ticks:
+                    continue
+                ard_state = _episode_ard_state(
+                    frozen, episode, archive_root, index_path, tick,
+                    series_rows=series_rows, latest_point=latest_point,
+                )
+                ev = d.check(episode, index_path, tick, available=at,
+                             ard=(ard_state['facts'] if frozen.get('ard_basis') and ard_state and ard_state['comparison'].get('same_measure') else None))
+                checked_events.append(dict(event_id=ev['event_id'], kind=ev['kind'], observed_at_ms=tick))
+            return checked_events, None
+    except BlockingIOError:
+        return [], 'condition_checker_already_running'
+
+
+def check_open(d, archive_root, *, exec_status_path=None):
+    """Publish native checks from frozen dossiers without exporting UI data or running reviews."""
+    at = d.clock()
+    shadow_modes = {'SHADOW_ONLY', 'SHADOW', 'DRY_RUN'}
+    mode = os.environ.get('ASTRA_PLAYER_EXECUTION_MODE', '').strip().upper()
+    if not mode:
+        mode = str((_load_fresh_exec_status(exec_status_path, now_ms=at) or {}).get('mode') or '').strip().upper()
+    # A missing coordinator snapshot cannot make an old shadow marker authoritative for a real hand.
+    respect_shadow_exit = mode in shadow_modes
+    paths = {}
+    rows = []
+    for link_file in sorted((d.root / 'dossiers').glob('*/hands/hand_*/tracking/link.json')):
+        hand = link_file.parent.parent
+        try:
+            if (link_file.parent / 'live_settlement.json').is_file():
+                continue
+            if respect_shadow_exit and (link_file.parent / 'terminal.json').is_file():
+                continue
+            expected = load(hand / 'expected.json')
+            expiry = expected['expiry_ms']
+            if at >= expiry:
+                continue
+            origin = load(link_file)['origin']
+            if origin['hand_id'] != hand.name or origin['dossier_id'] != hand.parent.parent.name:
+                raise Blocked('condition_check_link_identity_mismatch')
+            episode = hand.parent.parent / 'episodes' / dossier.key(origin['dossier_episode_id'])
+            if expiry not in paths:
+                paths[expiry] = _merge_index_points(archive_root, expiry, at)
+            checks, error = _run_due_checks(
+                d, episode, at, index_path=paths[expiry], archive_root=archive_root,
+                respect_shadow_exit=respect_shadow_exit)
+            rows.append(dict(hand_id=hand.name, checks=checks, error=error))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            rows.append(dict(hand_id=hand.name, checks=[], error=getattr(exc, 'code', type(exc).__name__)))
+    return rows
 
 
 def _call_with_supported_kwargs(fn, *args, **kwargs):
@@ -2081,6 +2124,104 @@ def _record_review_event(d, episode, decision):
     return d.event(episode, event_id, kind, body, observed=decision['requested_at_ms'], available=decided, decided=decided)
 
 
+def _recover_live_revoke_event(d, episode, decision, scope, frozen, origin, exec_status_path):
+    """Replay a committed LIVE intent from its original authorization, only if the event is absent."""
+    review_id = dossier.key(decision['review_id'])
+    event_path = episode / 'events' / (dossier.identity('ai_rev', review_id) + '.json')
+    if event_path.is_file():
+        event = load(event_path)
+        body = event.get('body') or {}
+        if (event.get('kind') != 'AI_REVOKE' or event.get('episode_id') != episode.name
+                or body.get('review_id') != review_id
+                or body.get('revoke_authorization') != decision.get('revoke_authorization')):
+            raise Blocked('committed_revoke_event_mismatch')
+        return True
+
+    if scope.get('position_scope') == 'LIVE_UNKNOWN_SCOPE':
+        return False
+    auth = decision.get('revoke_authorization')
+    context_ref = f'reviews/{review_id}/auth_context.json'
+    context = optional(episode / context_ref)
+    now = d.clock()
+    req, decided = decision.get('requested_at_ms'), decision.get('decided_at_ms')
+    expiry = frozen['contract']['expiry_ms']
+    if (not isinstance(auth, dict) or auth.get('authorized') is not True
+            or auth.get('version') != 'live_revoke_auth@1' or auth.get('auth_context_ref') != context_ref
+            or not isinstance(context, dict) or context.get('schema') != 'live_auth_context@1'
+            or context.get('live_gate_enforced') is not True or context.get('recovery_valid') is not True
+            or (type(req) is not int or type(decided) is not int or not 0 < req <= decided <= now < expiry)
+            or auth.get('dossier_id') != origin['dossier_id']
+            or auth.get('hand_id') != origin['hand_id'] or auth.get('p5_episode_id') != episode.name
+            or auth.get('condition_sha256') != origin.get('condition_sha256')):
+        return False
+    pre_es_scopes = {'PRE_ENTRY_NO_ES', 'PRE_ES_CONFIRMED', 'PRE_ES_INFLIGHT'}
+    is_pre_es_halt = auth['scope'] == 'PRE_ES_ENTRY'
+    unbound_pre_es = is_pre_es_halt and auth.get('exec_episode_id') is None
+    if unbound_pre_es:
+        if context.get('position_scope') != 'PRE_ENTRY_NO_ES' or scope['position_scope'] not in pre_es_scopes:
+            return False
+    elif auth.get('exec_episode_id') != scope.get('exec_episode_id'):
+        return False
+    keys = ('review_id', 'dossier_id', 'hand_id', 'p5_episode_id', 'exec_episode_id',
+            'input_sha256', 'condition_sha256', 'auth_context_ref', 'requested_at_ms', 'evidence_cutoff_ms')
+    if (any(context.get(k) != auth.get(k) for k in keys)
+            or context.get('requested_at_ms') != req
+            or context.get('short_instrument') != frozen['contract']['short_instrument']
+            or type(context.get('evidence_cutoff_ms')) is not int or context['evidence_cutoff_ms'] > req):
+        return False
+    if auth['scope'] == 'POST_ES_POSITION':
+        touch, anchor = context.get('touch_evaluation'), context.get('es_fill_anchor')
+        if (context.get('position_scope') != 'POST_ES_POSITION'
+                or not isinstance(touch, dict) or not isinstance(anchor, dict)
+                or touch.get('status') != auth.get('touch_status') or touch.get('witness_point') != auth.get('touch_witness')
+                or anchor.get('first_es_fill_at_ms') != auth.get('es_fill_at_ms')):
+            return False
+    elif auth['scope'] == 'PRE_ES_ENTRY':
+        if context.get('position_scope') not in pre_es_scopes:
+            return False
+    elif auth['scope'] != 'MECHANICAL_M1' or context.get('program_triggered') is not True:
+        return False
+    with _short_writer(d):
+        # A writer can have waited behind another dossier update. Recheck the live identity at publication.
+        now = d.clock()
+        if now >= expiry or (unbound_pre_es and now - req > 180_000):
+            return False
+        fresh_scope = _resolve_real_exec_scope_and_es_anchor(
+            exec_status_path, real_execution_context=None, dossier_id=origin['dossier_id'],
+            hand_id=origin['hand_id'], p5_episode_id=episode.name,
+            short_instrument=frozen['contract']['short_instrument'],
+            now_ms=now, cutoff_ms=now, live_gate_enforced=True,
+        )
+        if is_pre_es_halt and scope['position_scope'] in pre_es_scopes:
+            # Admission or ES submission may have advanced the entry phase while the writer was waiting.
+            exec_id = scope.get('exec_episode_id')
+            if (fresh_scope['position_scope'] not in pre_es_scopes
+                    or (exec_id and fresh_scope.get('exec_episode_id') != exec_id)):
+                return False
+        elif (fresh_scope['position_scope'] != scope['position_scope']
+                or fresh_scope.get('exec_episode_id') != scope.get('exec_episode_id')):
+            return False
+        hand_track = episode.parent.parent / 'hands' / dossier.key(origin['hand_id']) / 'tracking'
+        if (hand_track / 'live_settlement.json').is_file():
+            return False
+        _record_review_event(d, episode, decision)
+    return True
+
+
+def _repair_pre_es_halt_after_fill(d, episode, prior_reviews, scope, frozen, origin, exec_status_path):
+    if scope['position_scope'] != 'POST_ES_POSITION':
+        return
+    for decision in reversed(prior_reviews):
+        auth = decision.get('revoke_authorization')
+        if (isinstance(auth, dict) and auth.get('scope') == 'PRE_ES_ENTRY'
+                and _is_active_position_revoke(
+                    decision, post_es=True, live_gate_enforced=True, episode=episode,
+                    origin=origin, scope=scope, now_ms=d.clock(), allow_pre_es_halt=True,
+                )
+                and _recover_live_revoke_event(d, episode, decision, scope, frozen, origin, exec_status_path)):
+            return
+
+
 def _resume_revoke_action(d, episode, frozen, decision):
     rev_id = dossier.key(decision['review_id'])
     for event_file in (episode / 'events').glob('*.json'):
@@ -2679,7 +2820,7 @@ def _is_active_position_revoke(
     post_es: bool,
     live_gate_enforced: bool = False,
     condition_triggered: bool | None = None,
-    episode=None, origin=None, scope=None, now_ms=None,
+    episode=None, origin=None, scope=None, now_ms=None, allow_pre_es_halt=False,
 ) -> bool:
     if not _is_verified_revoke(record):
         return False
@@ -2711,6 +2852,8 @@ def _is_active_position_revoke(
             if exec_id and exec_id != scope.get('exec_episode_id'):
                 return False
             if granted_scope == 'PRE_ES_ENTRY':
+                if allow_pre_es_halt and exec_id and scope['position_scope'] == 'POST_ES_POSITION':
+                    return True
                 return scope['position_scope'] in {'PRE_ENTRY_NO_ES', 'PRE_ES_CONFIRMED', 'PRE_ES_INFLIGHT'}
             return scope['position_scope'] == 'POST_ES_POSITION' and granted_scope == 'POST_ES_POSITION'
     if post_es and isinstance(auth, dict) and auth.get('scope') == 'PRE_ES_ENTRY':
@@ -2842,6 +2985,11 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
     post_es_now = exec_scope_info.get('position_scope') == 'POST_ES_POSITION'
     cond_triggered_now = any(isinstance(e, dict) and e.get('kind') == 'CONDITION_TRIGGERED' for e in ep_events)
     prior_reviews, last_review = _load_prior_reviews_and_context(episode)
+    if eff_live_mode:
+        try:
+            _repair_pre_es_halt_after_fill(d, episode, prior_reviews, exec_scope_info, frozen, origin, exec_status_path)
+        except (OSError, ValueError, KeyError) as exc:
+            return dict(action='RECOVERY_PENDING', error=type(exc).__name__)
     verified_prior_revoke = next(
         (
             r for r in reversed(prior_reviews)
@@ -2855,6 +3003,12 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
         ),
         None,
     )
+    if verified_prior_revoke is not None and eff_live_mode:
+        try:
+            if not _recover_live_revoke_event(d, episode, verified_prior_revoke, exec_scope_info, frozen, origin, exec_status_path):
+                verified_prior_revoke = None
+        except (OSError, ValueError, KeyError) as exc:
+            return dict(action='RECOVERY_PENDING', review_id=verified_prior_revoke['review_id'], error=type(exc).__name__)
     if verified_prior_revoke is not None:
         if not eff_live_mode and _can_auto_shadow_exit(link_record, ep_meta, verified_prior_revoke):
             with _short_writer(d):
@@ -3185,7 +3339,6 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
                 None,
             )
             if completed is not None:
-                _record_review_event(d, episode, completed)
                 rec_verified_revoke = _is_active_position_revoke(
                     completed,
                     post_es=post_es_now,
@@ -3193,6 +3346,10 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
                     condition_triggered=cond_triggered_now,
                     episode=episode, origin=origin, scope=exec_scope_info, now_ms=at,
                 )
+                if not eff_live_mode or completed['verdict'] != 'REVOKE':
+                    _record_review_event(d, episode, completed)
+                elif rec_verified_revoke:
+                    rec_verified_revoke = _recover_live_revoke_event(d, episode, completed, exec_scope_info, frozen, origin, exec_status_path)
                 rec_verdict = completed['verdict'] if (rec_verified_revoke or completed['verdict'] != 'REVOKE') else None
                 rec_post_touch = bool(completed.get('touch_status') == 'CONFIRMED_TOUCHED')
                 prior_state = _call_with_supported_kwargs(
@@ -3992,6 +4149,7 @@ def _resolve_real_exec_scope_and_es_anchor(
             or (act_p5_ep and act_p5_ep != str(p5_episode_id))
             or (act_short and act_short != str(short_instrument))
             or not ep_id
+            or active.get('cashflow_settled') is True
         ):
             return {
                 'position_scope': 'LIVE_UNKNOWN_SCOPE',
@@ -4570,6 +4728,11 @@ def sync(d, hand, service, *, index_path=None, check_due=False, archive_root=Non
     cond_triggered_sync = any(isinstance(e, dict) and e.get('kind') == 'CONDITION_TRIGGERED' for e in ep_events_sync)
     post_es_sync = sync_scope.get('position_scope') == 'POST_ES_POSITION'
     prior_reviews, _last_review = _load_prior_reviews_and_context(episode)
+    if eff_live_mode:
+        try:
+            _repair_pre_es_halt_after_fill(d, episode, prior_reviews, sync_scope, frozen, link_record['origin'], exec_status_path)
+        except (OSError, ValueError, KeyError) as exc:
+            return dict(state='RECOVERY_PENDING', checks=[], error=type(exc).__name__)
     verified_prior_revoke = next(
         (
             r for r in reversed(prior_reviews)
@@ -4583,6 +4746,14 @@ def sync(d, hand, service, *, index_path=None, check_due=False, archive_root=Non
         ),
         None,
     )
+    if verified_prior_revoke is not None and eff_live_mode:
+        try:
+            if not _recover_live_revoke_event(d, episode, verified_prior_revoke, sync_scope, frozen, link_record['origin'], exec_status_path):
+                verified_prior_revoke = None
+        except (OSError, ValueError, KeyError) as exc:
+            return dict(state='RECOVERY_PENDING', checks=[],
+                        hold_review=dict(action='RECOVERY_PENDING', review_id=verified_prior_revoke['review_id'],
+                                         error=type(exc).__name__))
     if verified_prior_revoke is not None and eff_live_mode:
         return dict(
             state='LIVE_REVOKED_EXITING',
@@ -4764,9 +4935,10 @@ def sync(d, hand, service, *, index_path=None, check_due=False, archive_root=Non
                                       (ep['last_gap'] or {}).get('recorded_at_ms'),
                                       (None if eff_live_mode else (settlement or {}).get('settled_at_ms'))) if t is not None), default=None),
             available=at)
-        checks, check_error = (None, None) if terminal else _run_due_checks(
-            d, episode, at, index_path=ep_index, check_due=check_due, archive_root=archive_root,
-            series_rows=exported.get('points'), latest_point=exported.get('latest_point'))
+    checks, check_error = (None, None) if terminal or not (check_due or index_path is not None) else _run_due_checks(
+        d, episode, at, index_path=ep_index, check_due=check_due, archive_root=archive_root,
+        series_rows=exported.get('points'), latest_point=exported.get('latest_point'),
+        respect_shadow_exit=not eff_live_mode)
     review_result = None
     if run_review and not archived:
         review_result = evaluate_hold_management(
@@ -8595,7 +8767,7 @@ def sync_open(
     return [*kept_phase1, *out, *post_rows]
 
 
-_SYNC_OPEN_FAILED_STATES = {'LINK_UNVERIFIED', 'LOCK_BLOCKED', 'TRACKER_EXPORT_UNAVAILABLE'}
+_SYNC_OPEN_FAILED_STATES = {'LINK_UNVERIFIED', 'LOCK_BLOCKED', 'TRACKER_EXPORT_UNAVAILABLE', 'RECOVERY_PENDING'}
 _SYNC_OPEN_FAILED_STATUSES = {
     'DEAL_BLOCKED', 'NO_EVIDENCE', 'LLM_NOT_CONFIGURED', 'DAILY_BUDGET_EXHAUSTED',
     'TIMEOUT', 'REQUEST_FAILED', 'PARSE_FAILED', 'LATE', 'REPLY_WINDOW_CLOSED', 'ERROR',
@@ -8674,6 +8846,10 @@ def main(argv=None):
             command.add_argument('--archive', type=Path)
             command.add_argument('--exec-status-path', type=Path, default=None)
             command.add_argument('--live-budget-path', type=Path, default=None)
+    grid = sub.add_parser('check-open')
+    grid.add_argument('--root', type=Path, required=True)
+    grid.add_argument('--archive', type=Path, required=True)
+    grid.add_argument('--exec-status-path', type=Path, default=None)
     follow = sub.add_parser('sync-open')
     follow.add_argument('--root', type=Path, required=True)
     follow.add_argument('--check-due', action='store_true')
@@ -8693,6 +8869,12 @@ def main(argv=None):
     reval.add_argument('--archive', type=Path, default=None)
     reval.add_argument('--min-dte-ms', type=int, default=1_800_000)
     args = parser.parse_args(argv)
+    if args.command == 'check-open':
+        rows = check_open(dossier.Dossiers(args.root), args.archive, exec_status_path=args.exec_status_path)
+        print(dossier.encode(rows).decode('utf-8'), end='')
+        if any(row['error'] not in (None, 'condition_checker_already_running') for row in rows):
+            parser.exit(2, 'condition_checks_degraded\n')
+        return
     try:
         try:
             service = local_service(args.url, os.environ.get('ASTRA_AI_SHADOW_LOCK_TOKEN'))
@@ -8727,7 +8909,7 @@ def main(argv=None):
                 out = sync_open(
                     d,
                     service,
-                    check_due=args.check_due,
+                    check_due=args.check_due and os.environ.get('ASTRA_PLAYER_SEPARATE_M1_CHECKS') != '1',
                     archive_root=args.archive,
                     run_review=args.review,
                     exec_status_path=args.exec_status_path,

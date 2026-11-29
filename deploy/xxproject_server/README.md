@@ -1,6 +1,8 @@
 # Unified xxproject Server Release Package (`deploy/xxproject_server`)
 
-Single-commit authoritative release builder, verifier, atomic installer (21 unified `systemd` units), and non-FMZ rollback manager for the server-native xxproject production stack. Ad-hoc file hot-patches directly under `/opt/*` on production hosts are prohibited; every production update must ship as a verified `/opt/xxproject/releases/<release_id>` switch.
+Single-commit authoritative release builder, verifier, atomic installer (23 unified `systemd` units), and non-FMZ rollback manager for the server-native xxproject production stack. Ad-hoc file hot-patches directly under `/opt/*` on production hosts are prohibited; every production update must ship as a verified `/opt/xxproject/releases/<release_id>` switch.
+
+`astra-player-check.timer` publishes fixed-grid conditions through a dedicated service. `astra-player-sync.timer` keeps the existing hold-review schedule. The two services share the immutable dossier and use separate writer locks. When upgrading or rolling back across the split, the installer stops both timer lanes before switching `current`. Rollbacks to the combined service use the current deployer to retire both dedicated check units.
 
 ## Commands
 

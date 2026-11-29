@@ -2000,6 +2000,7 @@ def test_is_live_production_mode_and_sync_live_suppression(tmp_path, monkeypatch
         'attempt.json': dossier.encode({'review_id': rev_id, 'status': 'VALID'}),
     })
     now[0] += 1_000
+    tracking._record_review_event(d, ep, rev_dec)
     with serving(wb) as base:
         out_rev = tracking.sync(d, hand, post(base, wb), live_mode=True)
     assert out_rev['state'] == 'LIVE_REVOKED_EXITING'

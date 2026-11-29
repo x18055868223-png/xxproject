@@ -6,6 +6,7 @@ from decimal import Decimal
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 from typing import Any
 
@@ -692,6 +693,9 @@ def test_row05_pre_entry_ep_only_and_es_fill_race(tmp_path: Path, monkeypatch: p
         assert hr_pre["revoke_authorization"]["scope"] == "PRE_ES_ENTRY"
         assert json.loads((ep_dir3 / "trigger_state.json").read_text(encoding="utf-8"))["revoked"] is True
 
+        # Reproduce a crash after committing the PRE_ES decision, before its event was published.
+        pre_event = ep_dir3 / "events" / (dossier.identity("ai_rev", hr_pre["review_id"]) + ".json")
+        pre_event.unlink()
         # Step 2: Real coordinator now sees POST_ES_POSITION (`ES` filled); MUST NOT close position, and later post-ES touch MUST NOT deadlock!
         at_post3 = clk3[0] + 4 * MINUTE
         clk3[0] = at_post3
@@ -712,6 +716,7 @@ def test_row05_pre_entry_ep_only_and_es_fill_race(tmp_path: Path, monkeypatch: p
                 debounce_ms=0, cooldown_ms=0, real_execution_context=live_ctx3, live_mode=True, exec_status_path=st_path3,
             )
         assert len(calls3_post) == 1 and hr_post["action"] == "REVIEWED"
+        assert dossier.read(pre_event)["body"]["revoke_authorization"] == hr_pre["revoke_authorization"]
         assert hr_post["protocol_status"] == "DISCRETIONARY_REVOKE" and hr_post["revoke_authorization"]["authorized"] is True
         exec_p2._drive(coord3, venue3, short_inst3, long_inst3, n=10, dt_ms=1_500)
         assert st3.get_episode(ep3.episode_id).phase == contracts.LifecyclePhase.CASHFLOW_SETTLED
@@ -789,7 +794,10 @@ def test_row07_touched_invalid_attribution_and_ref_contracts_denied(
     assert expected_reason in parsed["revoke_authorization"]["deny_reasons"]
 
 
-def test_row06_and_row08_touched_hold_and_authorized_discretionary_e2e(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("recover", [False, True], ids=["normal", "recover_committed_revoke"])
+def test_row06_and_row08_touched_hold_and_authorized_discretionary_e2e(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recover: bool,
+) -> None:
     # Row 6: Touched + recovered + HOLD -> never forces exit
     wb, d_obj, arch, _dos, hand_dir, ep_dir, cond, clk, _sync_fn, hand_id, venue, st, coord, st_path = _setup_live_tp_spread(
         tmp_path, monkeypatch, tag="r6_r8"
@@ -843,13 +851,67 @@ def test_row06_and_row08_touched_hold_and_authorized_discretionary_e2e(tmp_path:
             d_clk2b = dossier.Dossiers(d_obj.root, clock=lambda: clk[0])
             _seed_m1_intact(d_clk2b, ep_dir, clk[0])
             live_ctx2b = tracking._resolve_live_execution_context_for_hand(st_path, hand_id, now_ms=clk[0])
+            if recover:
+                record_event = tracking._record_review_event
+
+                def failed_event(*args):
+                    raise OSError("committed decision, failed event write")
+
+                monkeypatch.setattr(tracking, "_record_review_event", failed_event)
             r_rev = tracking.evaluate_hold_management(
                 d_clk2b, hand_dir, exported2, archive_root=arch, index_path=idx2,
                 llm_config={"api_key": "k-r8", "model": "deepseek-v4-pro", "endpoint": llm_ep2},
                 debounce_ms=0, cooldown_ms=0, real_execution_context=live_ctx2b, live_mode=True, exec_status_path=st_path,
             )
-        assert r_rev["protocol_status"] == "DISCRETIONARY_REVOKE" and r_rev["shadow_action"] == "REVOKE_DISCRETIONARY"
-        assert r_rev["revoke_authorization"]["authorized"] is True
+        if recover:
+            assert r_rev["action"] == "RECOVERY_PENDING"
+            rev_id = r_rev["review_id"]
+            rev_dir = ep_dir / "reviews" / rev_id
+            decision = dossier.read(rev_dir / "decision.json")
+            event_file = ep_dir / "events" / (dossier.identity("ai_rev", rev_id) + ".json")
+            assert not event_file.exists()
+            assert decision["revoke_authorization"]["authorized"] is True
+
+            def no_workbench(*_):
+                raise tracking.Blocked("workbench unavailable")
+
+            def sync_again():
+                return tracking.sync(d_clk2b, hand_dir, no_workbench, run_review=True,
+                                     exec_status_path=st_path, live_mode=True)
+
+            assert sync_again()["state"] == "RECOVERY_PENDING"
+            assert not event_file.exists()
+            monkeypatch.setattr(tracking, "_record_review_event", record_event)
+            frozen_context = rev_dir / "auth_context.json"
+            context_bytes = frozen_context.read_bytes()
+            frozen_context.unlink()
+            with pytest.raises(tracking.Blocked, match="workbench unavailable"):
+                sync_again()
+            assert not event_file.exists()
+            frozen_context.write_bytes(context_bytes)
+            public_bytes = st_path.read_bytes()
+            public = json.loads(public_bytes)
+            public["active_episode"]["episode_id"] = "different-execution-episode"
+            st_path.write_text(json.dumps(public), encoding="utf-8")
+            with pytest.raises(tracking.Blocked, match="workbench unavailable"):
+                sync_again()
+            assert not event_file.exists()
+            public["active_episode"]["episode_id"] = decision["revoke_authorization"]["exec_episode_id"]
+            public["active_episode"]["cashflow_settled"] = True
+            st_path.write_text(json.dumps(public), encoding="utf-8")
+            with pytest.raises(tracking.Blocked, match="workbench unavailable"):
+                sync_again()
+            assert not event_file.exists()
+            st_path.write_bytes(public_bytes)
+            assert sync_again()["state"] == "LIVE_REVOKED_EXITING"
+            before = event_file.read_bytes()
+            assert dossier.read(event_file)["body"]["revoke_authorization"] == decision["revoke_authorization"]
+            monkeypatch.setattr(tracking, "_record_review_event", failed_event)
+            assert sync_again()["state"] == "LIVE_REVOKED_EXITING"
+            assert event_file.read_bytes() == before
+        else:
+            assert r_rev["protocol_status"] == "DISCRETIONARY_REVOKE" and r_rev["shadow_action"] == "REVOKE_DISCRETIONARY"
+            assert r_rev["revoke_authorization"]["authorized"] is True
         exec_p2._drive(coord, venue, short_inst, long_inst, n=10, dt_ms=1_500)
         ep_end = st.get_latest_episode()
         assert ep_end is not None and ep_end.phase == contracts.LifecyclePhase.CASHFLOW_SETTLED and ep_end.exit_latch_reason == "AI_REVOKE"
@@ -1298,6 +1360,161 @@ def test_native_m1_rejects_unbound_cross_hand_historical_and_future_receipts(tmp
         st.close()
 
 
+@pytest.mark.parametrize("binding", ["during_lock", "before_lock", "before_decision"])
+def test_pre_entry_revoke_recovery_keeps_original_scope_and_checks_age(tmp_path, monkeypatch, binding):
+    from contextlib import contextmanager
+
+    requested = 600_000
+    review_id = "rev_pre_recovery"
+    episode = tmp_path / "dossiers" / "d1" / "episodes" / "ep1"
+    event_path = episode / "events" / (dossier.identity("ai_rev", review_id) + ".json")
+    origin = {"dossier_id": "d1", "hand_id": "hand_1", "condition_sha256": "b" * 64}
+    original_id = "exec_same_hand" if binding == "before_decision" else None
+    auth = {
+        **origin, "review_id": review_id, "p5_episode_id": episode.name, "exec_episode_id": original_id,
+        "authorized": True, "scope": "PRE_ES_ENTRY", "version": "live_revoke_auth@1",
+        "path": "PRE_ES_ENTRY", "c_ids": ["C1"],
+        "auth_context_ref": f"reviews/{review_id}/auth_context.json",
+        "input_sha256": "a" * 64, "requested_at_ms": requested, "evidence_cutoff_ms": requested,
+    }
+    context_file = episode / auth["auth_context_ref"]
+    context_file.parent.mkdir(parents=True)
+    context_file.write_bytes(dossier.encode({
+        **auth, "schema": "live_auth_context@1", "live_gate_enforced": True, "recovery_valid": True,
+        "position_scope": "PRE_ES_CONFIRMED" if original_id else "PRE_ENTRY_NO_ES", "short_instrument": "short",
+    }))
+    decision = {
+        "review_id": review_id, "verdict": "REVOKE", "revoke_authorization": auth,
+        "public_reply": "Deterministic PRE_ES_ENTRY receipt", "input_sha256": auth["input_sha256"],
+        "protocol_status": "DISCRETIONARY_REVOKE", "shadow_action": "REVOKE_DISCRETIONARY",
+        "discretionary_revoke_attribution": "VERIFIED",
+        "requested_at_ms": requested, "decided_at_ms": requested + 10_000,
+    }
+    decision_file = context_file.with_name("decision.json")
+    decision_file.write_bytes(dossier.encode(decision))
+    clock = [requested + 179_000]
+    d = dossier.Dossiers(tmp_path, clock=lambda: clock[0])
+    frozen = {"contract": {"expiry_ms": 1_200_000, "short_instrument": "short"}}
+    (episode / "condition.json").write_bytes(dossier.encode({"entry_at_ms": requested - 1000}))
+    current = {"position_scope": "PRE_ES_INFLIGHT", "exec_episode_id": "exec_same_hand"}
+    scope = {"position_scope": "PRE_ENTRY_NO_ES", "exec_episode_id": None}
+    if binding == "before_lock":
+        scope = dict(current)
+    elif original_id:
+        scope = {"position_scope": "PRE_ES_CONFIRMED", "exec_episode_id": original_id}
+    monkeypatch.setattr(tracking, "_resolve_real_exec_scope_and_es_anchor", lambda *_a, **_kw: current)
+
+    @contextmanager
+    def delayed_writer(_d):
+        clock[0] = requested + 181_000
+        yield
+
+    if original_id is None:
+        with monkeypatch.context() as patch:
+            patch.setattr(tracking, "_short_writer", delayed_writer)
+            assert not tracking._recover_live_revoke_event(d, episode, decision, scope, frozen, origin, None)
+        assert not event_path.exists()
+
+    clock[0] = requested + 179_000
+    current["position_scope"] = "POST_ES_POSITION"
+    assert not tracking._recover_live_revoke_event(d, episode, decision, scope, frozen, origin, None)
+    assert not event_path.exists()
+
+    current["position_scope"] = "PRE_ES_INFLIGHT"
+    assert tracking._is_active_position_revoke(
+        decision, post_es=False, live_gate_enforced=True, episode=episode, origin=origin, scope=scope, now_ms=clock[0])
+    assert tracking._recover_live_revoke_event(d, episode, decision, scope, frozen, origin, None)
+    event = dossier.read(event_path)
+    assert event["body"]["revoke_authorization"] == auth
+    assert coord_mod._authorize_revoke_event_for_hand(
+        event, **origin, p5_episode_id=episode.name, cond_triggered=False,
+    )[:4] == (True, "REVOKE_PRE_ES_ENTRY", "PRE_ES_ENTRY", original_id)
+    before = event_path.read_bytes()
+    assert tracking._recover_live_revoke_event(d, episode, decision, scope, frozen, origin, None)
+    assert event_path.read_bytes() == before
+    assert dossier.read(decision_file) == decision
+
+
+@pytest.mark.parametrize("reply", [joint.HOLD_REPLY_TEXT, joint.HOLD_UNKNOWN_REPLY_TEXT,
+                                   _make_revoke_reply(affected=["C1"], key_facts={"new_refs": ["E1", "E2"], "counter_refs": ["K1"]})],
+                         ids=["hold", "unknown", "revoke"])
+def test_m1_check_process_runs_while_review_blocks(tmp_path, monkeypatch, reply):
+    _, d, arch, dos, hand, episode, cond, clock, _, hand_id, venue, st, coord, status = _setup_live_tp_spread(
+        tmp_path, monkeypatch, tag="split")
+    try:
+        short, long = cond["short_instrument"], cond["long_instrument"]
+        es_ts = _es_fill_ts_from_status(status)
+        at_review = es_ts + 6 * MINUTE
+        clock[0] = at_review
+        _refresh_live_status(coord, venue, short, long, at_review)
+        frozen = dossier.read(episode / "condition.json")
+        first = frozen["check_clock"]["first_at_ms"]
+        interval = frozen["check_clock"]["interval_ms"]
+        tick = first + ((at_review - first) // interval + 1) * interval
+        touch = (es_ts // MINUTE + 2) * MINUTE
+        idx = _dense_index_path(expiry_ms=cond["expiry_ms"], start_ms=frozen["entry_at_ms"], end_ms=at_review,
+                                base_price=60_350.0, overrides={touch: 60_000.0})
+        rows = _make_series_rows(entry_ms=frozen["entry_at_ms"], timestamps=[touch, at_review - MINUTE],
+                                 spots=[60_000.0, 60_350.0])
+        calls = []
+        entry = st.get_active_episode()
+        (hand / "tracking" / "terminal.json").write_bytes(dossier.encode({"export_id": "track_shadow"}))
+        d.event(episode, "shadow_exit_before_live", "SHADOW_EXITED", {})
+        subprocess_check = """
+import json, os, sys
+from tools import astra_player_tracking_v13 as tracking
+root, archive, exec_status, at, index = json.load(sys.stdin)
+os.environ.pop('ASTRA_PLAYER_EXECUTION_MODE', None)
+assert not tracking._is_live_production_mode(exec_status, now_ms=at)
+native_dossiers = tracking.dossier.Dossiers
+tracking.dossier.Dossiers = lambda root: native_dossiers(root, clock=lambda: at)
+tracking._merge_index_points = lambda *_: index
+tracking.local_service = lambda *_: (_ for _ in ()).throw(AssertionError('checker called workbench'))
+tracking.review.call_chat_llm = lambda *_a, **_k: (_ for _ in ()).throw(AssertionError('checker called LLM'))
+tracking.main(['check-open', '--root', root, '--archive', archive, '--exec-status-path', exec_status])
+"""
+        def blocked_review(*args, **kwargs):
+            calls.append(1)
+            clock[0] = tick + MINUTE
+            index = _dense_index_path(expiry_ms=cond["expiry_ms"], start_ms=frozen["entry_at_ms"],
+                                      end_ms=tick, base_price=60_350.0, overrides={tick: 59_500.0})
+            last_status = json.loads(status.read_text(encoding="utf-8"))
+            last_status["stale"] = True
+            stale_status = tmp_path / "unavailable_live_status.json"
+            if reply == joint.HOLD_REPLY_TEXT:
+                stale_status.write_text(json.dumps(last_status), encoding="utf-8")
+            payload = json.dumps([str(dos), str(arch), str(stale_status), clock[0], index])
+            # Deliberately hold the review/deal process lock across the real checker subprocess.
+            with dossier.writer(d.root):
+                for expected in (1, 0):
+                    checked = subprocess.run([sys.executable, "-B", "-c", subprocess_check],
+                                             input=payload, text=True, encoding="utf-8", capture_output=True,
+                                             cwd=ROOT, timeout=15, check=False)
+                    assert checked.returncode == 0, checked.stderr
+                    triggered = [e for row in json.loads(checked.stdout) for e in row["checks"]
+                                 if e["kind"] == "CONDITION_TRIGGERED"]
+                    assert len(triggered) == expected
+                    if expected:
+                        assert triggered[0]["observed_at_ms"] == tick
+                _refresh_live_status(coord, venue, short, long, clock[0])
+                assert st.get_episode(entry.episode_id).exit_latch_reason == "M1_MECHANICAL"
+            return {"text": reply, "http_status": 200}
+
+        monkeypatch.setattr(tracking.review, "call_chat_llm", blocked_review)
+        result = tracking.evaluate_hold_management(
+            dossier.Dossiers(d.root, clock=lambda: clock[0]), hand, _exported_payload(hand, cond, rows),
+            archive_root=arch, index_path=idx, llm_config={"api_key": "mock", "model": "deepseek-v4-pro"},
+            real_execution_context=tracking._resolve_live_execution_context_for_hand(status, hand_id, now_ms=at_review),
+            exec_status_path=status, live_mode=True)
+        assert result["action"] == "REVIEWED" and len(calls) == 1, result
+        exec_p2._drive(coord, venue, short, long, n=8, dt_ms=1500)
+        final = st.get_episode(entry.episode_id)
+        assert final.cashflow_settled and final.exit_latch_reason == "M1_MECHANICAL"
+        assert [c.purpose for c in st.get_commands(entry.episode_id)] == ["EP", "ES", "TP", "RX", "LX"]
+    finally:
+        st.close()
+
+
 def test_row12_m1_all_five_branches_and_historical_shadow_compat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Check baseline M1 policy on all 5 branches when CONDITION_TRIGGERED occurs on TP_MANAGED
     for branch in ("REVOKE", "HOLD", "UNKNOWN", "FAILED", "TIMEOUT"):
@@ -1311,7 +1528,7 @@ def test_row12_m1_all_five_branches_and_historical_shadow_compat(tmp_path: Path,
             at_m1 = es_ts + 5 * MINUTE
             clk[0] = at_m1
             venue.advance_time(at_m1 - venue.server_time_ms)
-            exec_p2._refresh_books(venue, short_inst, long_inst)
+            _refresh_live_status(coord, venue, short_inst, long_inst, at_m1)
             d_clk = dossier.Dossiers(d_obj.root, clock=lambda: clk[0])
             joint._emit_native_m1(d_clk, ep_dir, at_m1)
             assert coord.has_fast_poll_trigger(st.get_active_episode(), {}, at_m1)
@@ -1349,6 +1566,30 @@ def test_row12_m1_all_five_branches_and_historical_shadow_compat(tmp_path: Path,
             assert ep_res is not None
             if branch == "REVOKE":
                 assert hr["shadow_action"] == "REVOKE_ALIGNED"
+                auth = hr["revoke_authorization"]
+                assert auth["authorized"] and auth["scope"] == "MECHANICAL_M1"
+                event_path = ep_dir / "events" / (dossier.identity("ai_rev", hr["review_id"]) + ".json")
+                event_path.unlink()
+                link = dossier.read(hand_dir / "tracking" / "link.json")
+                frozen = dossier.read(ep_dir / "condition.json")
+                decision = dossier.read(ep_dir / "reviews" / hr["review_id"] / "decision.json")
+                pub = json.loads(st_path.read_text(encoding="utf-8"))
+                # The coordinator has settled the execution, but Player has yet to archive it.
+                pub["active_episode"] = {
+                    "hand_id": hand_id, "episode_id": ep_res.episode_id, "cashflow_settled": True,
+                }
+                pub["generated_at_ms"] = at_m1
+                st_path.write_text(json.dumps(pub), encoding="utf-8")
+                scope = tracking._resolve_real_exec_scope_and_es_anchor(
+                    st_path, real_execution_context=None, dossier_id=link["origin"]["dossier_id"],
+                    hand_id=hand_id, p5_episode_id=ep_dir.name, short_instrument=short_inst,
+                    now_ms=at_m1, cutoff_ms=at_m1, live_gate_enforced=True,
+                )
+                assert scope["position_scope"] == "LIVE_UNKNOWN_SCOPE"
+                assert scope["exec_episode_id"] == auth["exec_episode_id"] == ep_res.episode_id
+                assert not tracking._recover_live_revoke_event(
+                    d_clk, ep_dir, decision, scope, frozen, link["origin"], st_path)
+                assert not event_path.exists()
             elif branch == "HOLD":
                 assert hr["protocol_status"] == "CONFLICT_WITH_FROZEN_INVALIDATION"
             elif branch == "UNKNOWN":
