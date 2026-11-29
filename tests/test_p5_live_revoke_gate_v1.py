@@ -124,6 +124,7 @@ def _setup_live_tp_spread(
     mode: str = "LIVE",
     env_tag: str = "live",
     tag: str = "case",
+    enter: bool = True,
 ) -> tuple[Any, dossier.Dossiers, Path, Path, Path, Path, dict[str, Any], list[int], Any, str, Any, store.ExecutionStore, coord_mod.ExecutionCoordinator, Path]:
     monkeypatch.setenv("LLM_API_KEY", f"k-{tag}")
     monkeypatch.setenv("ASTRA_PLAYER_USAGE_LEDGER", str(tmp_path / f"{tag}_sh.json"))
@@ -162,9 +163,10 @@ def _setup_live_tp_spread(
             run_tick_after=False,
         )
     st_path = tmp_path / f"{tag}_ex" / "public_status.json"
-    exec_p2._drive(coord, venue, short_inst, long_inst, n=4, dt_ms=50)
-    ep = st.get_latest_episode()
-    assert ep is not None and ep.phase == contracts.LifecyclePhase.TP_MANAGED
+    if enter:
+        exec_p2._drive(coord, venue, short_inst, long_inst, n=4, dt_ms=50)
+        ep = st.get_latest_episode()
+        assert ep is not None and ep.phase == contracts.LifecyclePhase.TP_MANAGED
     return wb, d_obj, arch, dos, hand_dir, ep_dir, cond, clk, sync_fn, hand_id, venue, st, coord, st_path
 
 
@@ -583,7 +585,7 @@ def test_row05_pre_entry_ep_only_and_es_fill_race(tmp_path: Path, monkeypatch: p
         exec_p2._drive(coord, venue, short_inst, long_inst, n=6, dt_ms=500)
         ep_a = st.get_latest_episode()
         assert ep_a is not None and ep_a.phase == contracts.LifecyclePhase.CASHFLOW_SETTLED
-        assert ep_a.exit_latch_reason == "AI_REVOKE"
+        assert not ep_a.exit_latched and ep_a.entry_halt_reason == "P5_PRE_ES_REVOKE_HALT"
         cmds_a = st.get_commands(ep_a.episode_id)
         assert cmds_a[0].purpose == "EP" and cmds_a[-1].purpose == "LX"
         assert all(c.filled_amount == ZERO for c in cmds_a if c.purpose == "ES")
@@ -899,11 +901,17 @@ def test_row09_security_bypass_matrix_and_degraded_reader(tmp_path: Path) -> Non
     ep_match = contracts.EpisodeState(
         episode_id="exec_1", env="PROD", subaccount_id="main", dossier_id="d1", hand_id="h1", p5_episode_id="ep1",
         side="put", short_instrument="BTC-29NOV26-59000-P", long_instrument="BTC-29NOV26-57000-P",
-        short_strike_usd=D("59000"), long_strike_usd=D("57000"), expiry_ms=1795939200000, contract_hash="ch",
+        short_strike_usd=D("59000"), long_strike_usd=D("57000"), expiry_ms=1795939200000, decision_sha256="d" * 64,
+        contract_hash=contracts.compute_contract_hash(
+            dossier_id="d1", hand_id="h1", p5_episode_id="ep1", decision_sha256="d" * 64,
+            condition_sha256="b" * 64, short_instrument="BTC-29NOV26-59000-P",
+            long_instrument="BTC-29NOV26-57000-P", expiry_ms=1795939200000),
         phase=contracts.LifecyclePhase.TP_MANAGED, created_at_ms=1,
     )
     ep_other = contracts.EpisodeState(**{**ep_match.__dict__, "episode_id": "exec_OTHER"})
     assert policy.classify_p5_revoke_for_episode(deg_ok, ep_match) == ("EXIT", "AI_REVOKE")
+    wrong_hash = contracts.P5DecisionContract(**{**deg_ok.__dict__, "revoke_condition_sha256": "e" * 64})
+    assert policy.classify_p5_revoke_for_episode(wrong_hash, ep_match)[0] == "HALT_ENTRY_ONLY"
     assert policy.classify_p5_revoke_for_episode(deg_ok, ep_other) == ("HALT_ENTRY_ONLY", "P5_UNVERIFIED_REVOKE_HALT")
 
 
@@ -1114,6 +1122,19 @@ def test_row11_anti_deadlock_after_pretouch_budget_exhaustion_cooldown_and_dedup
             )
         assert len(touch_calls) == 1 and r_touch["action"] == "REVIEWED" and r_touch["touch_status"] == "CONFIRMED_TOUCHED"
 
+        state_after_touch = dossier.read(ep_dir / "trigger_state.json")
+        assert state_after_touch["post_touch_dedup_reset"] and state_after_touch["post_touch_ordinary_review_count"] == 0
+        with p5_e2e._sse_mock_server(lambda _i, _b: {"text": joint.HOLD_REPLY_TEXT}) as (endpoint, repeated):
+            tracking.evaluate_hold_management(
+                dossier.Dossiers(d_obj.root, clock=lambda: clk[0]), hand_dir,
+                _exported_payload(hand_dir, cond, rows_touch), archive_root=arch, index_path=idx_touch,
+                llm_config={"api_key": "k-ad", "model": "deepseek-v4-pro", "endpoint": endpoint},
+                soft_budget=2, real_execution_context=live_ctx_touch, live_mode=True, exec_status_path=st_path)
+        assert not repeated
+        restored = dossier.read(ep_dir / "trigger_state.json")
+        assert restored["dispatched_signatures"] == state_after_touch["dispatched_signatures"]
+        assert restored["post_touch_dedup_reset"] and restored["post_touch_ordinary_review_count"] == 0
+
         # 4) Later post-touch ordinary deterioration (`near_zone` -> 60_040) after HOLD -> MUST NOT be blocked by pre-touch 2/2 budget OR dedup!
         at_post2 = at_touch + 35 * MINUTE
         clk[0] = at_post2
@@ -1157,6 +1178,126 @@ def test_row11_anti_deadlock_after_pretouch_budget_exhaustion_cooldown_and_dedup
 # Row 12: M1 Pre-Deploy 5-Branch Matrix + Historical Shadow Preservation
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize(("pending_leg", "cancel_fill"), [("ES", "0"), ("ES", "0.1"), ("TP", "0.1"), ("TP", "0.2")])
+def test_native_m1_fill_during_cancel_and_restart(tmp_path, monkeypatch, pending_leg, cancel_fill):
+    # Keep the simulated ES unacknowledged by the matching engine until its cancellation.
+    *_, hand, ep_dir, cond, clock, _sync, _hand_id, venue, st, coord, status = _setup_live_tp_spread(
+        tmp_path, monkeypatch, tag="race", enter=pending_leg == "TP")
+    short, long = cond["short_instrument"], cond["long_instrument"]
+    adapter = coord.adapter
+    if pending_leg == "ES":
+        submit = adapter.submit_order
+
+        def queue_es(**order):
+            if ":ES:" in order["label"]:
+                order.update(time_in_force="GTC", limit_price=D("0.045"))
+            return submit(**order)
+
+        monkeypatch.setattr(adapter, "submit_order", queue_es)
+        exec_p2._drive(coord, venue, short, long)
+    current = st.get_active_episode()
+    assert any(c.purpose == pending_leg and c.status == contracts.CommandStatus.OPEN
+               for c in st.get_commands(current.episode_id))
+    first = dossier.read(ep_dir / "condition.json")["check_clock"]["first_at_ms"]
+    clock[0] = max(venue.server_time_ms, first + MINUTE)
+    venue.set_server_time(clock[0])
+    writer = dossier.Dossiers(coord.dossier_root, clock=lambda: clock[0])
+    event = joint._emit_native_m1(writer, ep_dir, clock[0])
+    assert joint._emit_native_m1(writer, ep_dir, clock[0]) == event
+    # Inflight review and damaged hand materials cannot delay the already published native check.
+    (ep_dir / "trigger_state.json").write_text('{"inflight":true}', encoding="utf-8")
+    (hand / "decision.json").write_text("{", encoding="utf-8")
+    assert coord.has_fast_poll_trigger(current, {}, clock[0])
+    if pending_leg == "TP":
+        broken_revoke = dict(version="live_revoke_auth@1", authorized=True, dossier_id=current.dossier_id,
+                             hand_id=hand.name, p5_episode_id=ep_dir.name, exec_episode_id=current.episode_id,
+                             condition_sha256=event["body"]["mechanical_condition"]["condition_sha256"],
+                             review_id="rev_bad", input_sha256="a" * 64, c_ids=["C1"],
+                             auth_context_ref="reviews/rev_bad/auth_context.json", scope="POST_ES_POSITION",
+                             path="POST_ES_DISCRETIONARY", es_fill_at_ms=current.created_at_ms,
+                             touch_status="CONFIRMED_TOUCHED",
+                             touch_witness={"price_usd": "NaN", "timestamp_ms": clock[0]})
+        writer.event(ep_dir, "rev_bad", "AI_REVOKE",
+                     dict(public_reply="Malformed touch evidence", review_id="rev_bad", input_sha256="a" * 64,
+                          shadow_action="REVOKE_DISCRETIONARY", protocol_status="DISCRETIONARY_REVOKE",
+                          discretionary_revoke_attribution="VERIFIED", revoke_authorization=broken_revoke))
+    venue.inject_drop_next_cancel_ack(concurrent_fill_qty=D(cancel_fill),
+                                      concurrent_fill_price=D("0.001"), cancel_succeeded_if_remaining=True)
+    exec_p2._drive(coord, venue, short, long, n=1)
+    try:
+        state = st.get_episode(current.episode_id)
+        assert state.entry_halt_reason == "M1_MECHANICAL"
+        assert state.exit_latched is (pending_leg == "TP")
+        assert not any(c.purpose == "RX" for c in st.get_commands(current.episode_id))
+    finally:
+        st.close()
+
+    (ep_dir / "events" / (event["event_id"] + ".json")).unlink()
+    reopened = store.ExecutionStore(status.parent / "exec.sqlite3")
+    try:
+        resumed = coord_mod.ExecutionCoordinator(mode="LIVE", env_tag="live", subaccount_id="sub-live-1",
+                                                store=reopened, adapter=adapter, config=coord.config,
+                                                status_path=status, dossier_root=coord.dossier_root)
+        resumed.startup_init(now_ms=venue.server_time_ms)
+        exec_p2._drive(resumed, venue, short, long, n=10, dt_ms=1500)
+        final = reopened.get_episode(current.episode_id)
+        cmds = reopened.get_commands(current.episode_id)
+        rx = [c for c in cmds if c.purpose == "RX"]
+        expected = D(cancel_fill) if pending_leg == "ES" else D("0.2") - D(cancel_fill)
+        assert sum((c.filled_amount for c in rx), ZERO) == expected
+        assert all(c.reduce_only for c in rx) and len(rx) == int(expected > 0)
+        assert len([c for c in cmds if c.purpose == "ES"]) == 1
+        assert final.cashflow_settled and final.short_liability_cleared and not venue.get_positions()
+        reason = coord_mod.derive_actual_exit_reason(final, reopened.rebuild_episode_ledger(current.episode_id))
+        if pending_leg == "ES" and expected == 0:
+            assert not final.exit_latched and reason == "LONG_ONLY_ABORT_EXIT"
+        elif expected == 0:
+            assert final.exit_latch_reason == "M1_MECHANICAL" and reason == "TP_FILLED_EARLY_EXIT"
+        else:
+            assert final.exit_latch_reason == "M1_MECHANICAL" and reason == "M1_MECHANICAL_EXIT"
+    finally:
+        reopened.close()
+
+
+def test_native_m1_rejects_unbound_cross_hand_historical_and_future_receipts(tmp_path, monkeypatch):
+    *_, hand, ep_dir, cond, clock, _sync, _hid, venue, st, coord, _status = _setup_live_tp_spread(
+        tmp_path, monkeypatch, tag="wrong")
+    try:
+        current = st.get_active_episode()
+        clock[0] = max(venue.server_time_ms, dossier.read(ep_dir / "condition.json")["check_clock"]["first_at_ms"] + MINUTE)
+        writer = dossier.Dossiers(coord.dossier_root, clock=lambda: clock[0])
+        original = joint._emit_native_m1(writer, ep_dir, clock[0])
+        path = ep_dir / "events" / (original["event_id"] + ".json")
+        path.unlink()
+        for patch in ({"hand_id": "another"}, {"p5_episode_id": "another"}, {"dossier_id": "another"},
+                      {"condition_sha256": "f" * 64}, {"recorded_at_ms": clock[0] + 60_000},
+                      {"recorded_at_ms": current.created_at_ms - 1}, {"bare": True}):
+            ev = deepcopy(original)
+            binding = ev["body"]["mechanical_condition"]
+            if "recorded_at_ms" in patch:
+                ev.update(patch)
+            elif "bare" in patch:
+                ev["body"] = {"result": {"status": "triggered"}}
+            else:
+                binding.update(patch)
+                ev["event_id"] = dossier.identity("check", ev["observed_at_ms"], ev["body"]["path_used"],
+                                                  ev["available_at_ms"], ev["body"]["result"], binding)
+            invalid = path.with_name(ev["event_id"] + ".json")
+            invalid.write_bytes(dossier.encode(ev))
+            try:
+                c = coord_mod.read_hand_p5_state(coord.dossier_root, dossier_id=current.dossier_id,
+                                                 hand_id=hand.name, p5_episode_id=ep_dir.name)
+                assert not policy.mechanical_condition_active(current, c, clock[0])
+                venue.set_server_time(clock[0])
+                coord.run_tick(now_ms=clock[0])
+                assert not st.get_episode(current.episode_id).exit_latched
+            finally:
+                invalid.unlink()
+        assert [c.purpose for c in st.get_commands(current.episode_id)] == ["EP", "ES", "TP"]
+    finally:
+        st.close()
+
+
 def test_row12_m1_all_five_branches_and_historical_shadow_compat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Check baseline M1 policy on all 5 branches when CONDITION_TRIGGERED occurs on TP_MANAGED
     for branch in ("REVOKE", "HOLD", "UNKNOWN", "FAILED", "TIMEOUT"):
@@ -1172,11 +1313,8 @@ def test_row12_m1_all_five_branches_and_historical_shadow_compat(tmp_path: Path,
             venue.advance_time(at_m1 - venue.server_time_ms)
             exec_p2._refresh_books(venue, short_inst, long_inst)
             d_clk = dossier.Dossiers(d_obj.root, clock=lambda: clk[0])
-            d_clk.event(
-                ep_dir, dossier.identity("chk_m1", at_m1), "CONDITION_TRIGGERED",
-                {"result": {"status": "triggered", "rule": "entry_not_returned", "breach_usd": 59_500.0}},
-                observed=at_m1 - 1_000, available=at_m1,
-            )
+            joint._emit_native_m1(d_clk, ep_dir, at_m1)
+            assert coord.has_fast_poll_trigger(st.get_active_episode(), {}, at_m1)
             idx_m1 = _dense_index_path(expiry_ms=exp_ms, start_ms=es_ts, end_ms=at_m1, base_price=59_500.0)
             rows_m1 = _make_series_rows(entry_ms=cond_entry_ms(ep_dir), timestamps=[es_ts + MINUTE, at_m1 - MINUTE], spots=[60_200.0, 59_500.0], short_strike=60_000.0)
             live_ctx = tracking._resolve_live_execution_context_for_hand(st_path, hand_id, now_ms=at_m1)
@@ -1211,17 +1349,19 @@ def test_row12_m1_all_five_branches_and_historical_shadow_compat(tmp_path: Path,
             assert ep_res is not None
             if branch == "REVOKE":
                 assert hr["shadow_action"] == "REVOKE_ALIGNED"
-                assert ep_res.phase == contracts.LifecyclePhase.CASHFLOW_SETTLED and ep_res.exit_latch_reason == "AI_REVOKE"
+            elif branch == "HOLD":
+                assert hr["protocol_status"] == "CONFLICT_WITH_FROZEN_INVALIDATION"
+            elif branch == "UNKNOWN":
+                assert hr["shadow_action"] == "HOLD_UNKNOWN_OBSERVE"
             else:
-                # Explicitly documents the confirmed independent baseline M1 deployment blocker:
-                # Non-REVOKE / FAILED / TIMEOUT after CONDITION_TRIGGERED leaves TP_MANAGED open without mechanical exit!
-                if branch == "HOLD":
-                    assert hr["protocol_status"] == "CONFLICT_WITH_FROZEN_INVALIDATION"
-                elif branch == "UNKNOWN":
-                    assert hr["shadow_action"] == "HOLD_UNKNOWN_OBSERVE"
-                else:
-                    assert hr["action"] == "FAILED"
-                assert ep_res.exit_latched is False and ep_res.phase == contracts.LifecyclePhase.TP_MANAGED
+                assert hr["action"] == "FAILED"
+            assert ep_res.entry_halted and ep_res.exit_latched and ep_res.exit_latch_reason == "M1_MECHANICAL"
+            assert ep_res.phase == contracts.LifecyclePhase.CASHFLOW_SETTLED
+            cmds = st.get_commands(ep_res.episode_id)
+            assert [c.purpose for c in cmds] == ["EP", "ES", "TP", "RX", "LX"]
+            assert cmds[2].status == contracts.CommandStatus.CANCELLED and cmds[3].reduce_only
+            assert not venue.get_positions()
+            assert coord_mod.derive_actual_exit_reason(ep_res, st.rebuild_episode_ledger(ep_res.episode_id)) == "M1_MECHANICAL_EXIT"
         finally:
             st.close()
 

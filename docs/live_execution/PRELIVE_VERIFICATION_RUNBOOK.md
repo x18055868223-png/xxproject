@@ -1,6 +1,6 @@
 # xxproject 执行层 Linux 隔离验收与受控主网实盘验收清单
 
-> 权威实盘路线与缺口清单见 [LIVE_EXECUTION_ACCESS_PLAN.md](LIVE_EXECUTION_ACCESS_PLAN.md)；行为合同以 `live-exec-behavior@1.2.0` 与当前源码为准（Testnet 已退出路线）。  
+> 权威实盘路线与缺口清单见 [LIVE_EXECUTION_ACCESS_PLAN.md](LIVE_EXECUTION_ACCESS_PLAN.md)；行为合同以 `live-exec-behavior@1.3.0` 与当前源码为准（Testnet 已退出路线）。
 > **当前状态**：`SHADOW_ONLY`（已上线 `4f97732b`；**真实交易写权限关闭**，未完成主网 `LIVE` 适配与正式主网 API Key 准入核验前，严禁在生产启用非 `SHADOW_ONLY` 模式）。
 
 **唯一执行路线**：**`阶段 1：自然影子轮取证` → `阶段 2：准备 Deribit 主网接入` → `阶段 3：受控金额实盘验证`**。

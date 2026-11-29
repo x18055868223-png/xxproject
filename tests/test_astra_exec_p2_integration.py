@@ -1,4 +1,4 @@
-"""P2 Integration, Smoke & Adversarial Counterexample Suite (live-exec-behavior@1.2.0)."""
+"""P2 Integration, Smoke & Adversarial Counterexample Suite (live-exec-behavior@1.3.0)."""
 from __future__ import annotations
 
 import datetime as dt
@@ -558,35 +558,27 @@ def _write_p5_event(
     ep_id: str = "episode_95ef7494c06605a6b7e59e9c",
     ts_ms: int,
     review_id: str = "rev_001",
-    shadow_action: str = "REVOKE_ALIGNED",
-    protocol_status: str = "REVOKE_VERIFIED",
-    with_mechanical_trigger: bool = True,
+    position: contracts.EpisodeState | None = None,
 ) -> Path:
     ev_dir = dossier_root / "dossiers" / dossier_id / "episodes" / ep_id / "events"
     ev_dir.mkdir(parents=True, exist_ok=True)
     fname = f"ev_{ts_ms}_{kind.lower()}.json"
     body: dict[str, Any] = {}
     if kind == "AI_REVOKE":
-        if with_mechanical_trigger and shadow_action == "REVOKE_ALIGNED" and protocol_status not in {"DISCRETIONARY_REVOKE_UNVERIFIED", "UNVERIFIED"}:
-            trig_p = ev_dir / f"ev_{ts_ms - 1}_condition_triggered.json"
-            if not trig_p.exists():
-                trig_p.write_text(
-                    json.dumps(
-                        {
-                            "kind": "CONDITION_TRIGGERED",
-                            "recorded_at_ms": ts_ms - 1,
-                            "observed_at_ms": ts_ms - 1,
-                            "body": {"result": {"status": "triggered"}},
-                        }
-                    ),
-                    encoding="utf-8",
-                )
-        body = {
-            "review_id": review_id,
-            "shadow_action": shadow_action,
-            "protocol_status": protocol_status,
-            "trigger_reason": "structure_invalidated",
-        }
+        hand_id = json.loads((ev_dir.parent / "episode.json").read_text(encoding="utf-8"))["hand_id"]
+        link = ev_dir.parent.parent.parent / "hands" / hand_id / "tracking" / "link.json"
+        origin = json.loads(link.read_text(encoding="utf-8"))["origin"]
+        digest = origin.get("condition_sha256") or hashlib.sha256((ev_dir.parent / "condition.json").read_bytes()).hexdigest()
+        auth = dict(version="live_revoke_auth@1", authorized=True, dossier_id=dossier_id,
+                    hand_id=hand_id, p5_episode_id=ep_id, condition_sha256=digest, review_id=review_id,
+                    input_sha256="a" * 64, c_ids=["C1"], auth_context_ref=f"reviews/{review_id}/auth_context.json",
+                    path="PRE_ES_ENTRY", scope="PRE_ES_ENTRY")
+        if position is not None:
+            auth.update(path="POST_ES_DISCRETIONARY", scope="POST_ES_POSITION", exec_episode_id=position.episode_id,
+                        es_fill_at_ms=position.created_at_ms, touch_status="CONFIRMED_TOUCHED",
+                        touch_witness={"timestamp_ms": ts_ms, "price_usd": float(position.short_strike_usd)})
+        body = dict(review_id=review_id, shadow_action="REVOKE_DISCRETIONARY", protocol_status="DISCRETIONARY_REVOKE",
+                    discretionary_revoke_attribution="VERIFIED", input_sha256="a" * 64, revoke_authorization=auth)
     p = ev_dir / fname
     p.write_text(
         json.dumps(
@@ -711,7 +703,7 @@ def test_e2e_2_full_entry_ai_revoke_rx_and_lx(tmp_path: Path):
     try:
         _build_p5_dossier(dos_root, decided_at_ms=venue.server_time_ms - 5_000)
         _drive(coord, venue, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=4, dt_ms=50)
-        _write_p5_event(dos_root, kind="AI_REVOKE", ts_ms=venue.server_time_ms)
+        _write_p5_event(dos_root, position=st.get_latest_episode(), kind="AI_REVOKE", ts_ms=venue.server_time_ms)
         venue.set_book("BTC-25NOV26-62000-P", bid="0.0080", bid_size="5.0", ask="0.0085", ask_size="5.0", mark_price="0.0083", max_price="0.05")
         _drive(coord, venue, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=6, dt_ms=500)
 
@@ -771,7 +763,7 @@ def test_e2e_4_mid_entry_ai_revoke_rx_before_lx(tmp_path: Path):
     try:
         _build_p5_dossier(dos_root, decided_at_ms=venue.server_time_ms - 5_000)
         _drive(coord, venue, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=2, dt_ms=20)
-        _write_p5_event(dos_root, kind="AI_REVOKE", ts_ms=venue.server_time_ms)
+        _write_p5_event(dos_root, position=st.get_latest_episode(), kind="AI_REVOKE", ts_ms=venue.server_time_ms)
         _drive(coord, venue, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=8, dt_ms=100)
 
         ep = st.get_latest_episode()
@@ -1216,15 +1208,8 @@ def test_p5_cli_sync_open_reads_public_status_and_bypasses_exhausted_shadow_budg
             _refresh_books(venue, short_inst, long_inst)
             coord.run_tick(now_ms=now[0])
             with p5_mod._short_writer(d):
-                d.event(
-                    ep_dir,
-                    p5_mod.dossier.identity("chk", now[0] - pt13_test.M),
-                    "CONDITION_TRIGGERED",
-                    {"result": {"rule": "entry_not_returned"}},
-                    observed=now[0] - pt13_test.M,
-                    available=now[0],
-                )
-            coord.run_tick(now_ms=now[0])
+                from test_p5_exec_unified_joint import _emit_native_m1
+                _emit_native_m1(d, ep_dir, now[0])
 
             monkeypatch.setenv("ASTRA_AI_SHADOW_LOCK_TOKEN", str(wb.config.shadow_service_token))
             monkeypatch.setenv("LLM_API_KEY", "test-key")
@@ -1577,7 +1562,7 @@ def test_release_build_deploy_health_and_testnet_t1_to_t5_harness(tmp_path: Path
         if not ep:
             return
         if ep.phase == contracts.LifecyclePhase.TP_MANAGED and step_idx == 3:
-            _write_p5_event(c_obj.dossier_root, dossier_id=ep.dossier_id, ep_id=ep.p5_episode_id, kind="AI_REVOKE", ts_ms=venue2.server_time_ms)  # type: ignore[arg-type]
+            _write_p5_event(c_obj.dossier_root, dossier_id=ep.dossier_id, ep_id=ep.p5_episode_id, position=ep, kind="AI_REVOKE", ts_ms=venue2.server_time_ms)  # type: ignore[arg-type]
         _refresh_books(venue2, ep.short_instrument, ep.long_instrument)
 
     rc2, res2 = tv_mod.run_testnet_scenario(
@@ -2001,7 +1986,7 @@ def test_m1_real_wall_clock_subaccount_socket_startup_dcod_and_fast_poll(tmp_pat
             auth_epoch=1, entry_started_at_ms=t_base - 1_000, entry_closed=True,
         )
         unver_rev = contracts.P5DecisionContract(**{**fresh_c.__dict__, "hand_id": "h_act", "revoked": True, "revoke_shadow_action": "DISCRETIONARY_REVOKE_UNVERIFIED"})
-        ver_rev = contracts.P5DecisionContract(**{**fresh_c.__dict__, "hand_id": "h_act", "revoked": True, "condition_triggered": True, "revoke_shadow_action": "REVOKE_ALIGNED"})
+        ver_rev = contracts.P5DecisionContract(**{**fresh_c.__dict__, "hand_id": "h_act", "revoked": True, "revoke_auth_scope": "POST_ES_POSITION", "revoke_exec_episode_id": "ep_x", "revoke_condition_sha256": "s2", "revoke_shadow_action": "REVOKE_DISCRETIONARY"})
         assert c_fp.has_fast_poll_trigger(dummy_ep, {"h_act": unver_rev}, t_base) is False
         assert c_fp.has_fast_poll_trigger(dummy_ep, {"h_act": ver_rev}, t_base) is True
     finally:
@@ -2205,7 +2190,7 @@ def test_m4_simulated_t3_t4_single_both_itm_t5_and_negative_no_false_pass(tmp_pa
         v5.advance_time(500)
         ep = c5.store.get_latest_episode()
         if ep is not None and ep.phase == contracts.LifecyclePhase.TP_MANAGED and step_idx >= 3:
-            _write_p5_event(c5.dossier_root, dossier_id=ep.dossier_id, ep_id=ep.p5_episode_id, kind="AI_REVOKE", ts_ms=v5.server_time_ms)  # type: ignore[arg-type]
+            _write_p5_event(c5.dossier_root, dossier_id=ep.dossier_id, ep_id=ep.p5_episode_id, position=ep, kind="AI_REVOKE", ts_ms=v5.server_time_ms)  # type: ignore[arg-type]
         _refresh_books(v5, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P")
 
     rc5, res5 = tv_mod.run_testnet_scenario(
@@ -2602,7 +2587,7 @@ def test_audit_1_historical_bad_note_and_corrupt_files_never_mask_revoke_or_allo
         ep_open = st_b.get_latest_episode()
         assert ep_open is not None and ep_open.phase == contracts.LifecyclePhase.TP_MANAGED
 
-        _write_p5_event(dos_b, kind="AI_REVOKE", ts_ms=venue_b.server_time_ms)
+        _write_p5_event(dos_b, position=ep_open, kind="AI_REVOKE", ts_ms=venue_b.server_time_ms)
         _seed_historical_bad_dossier_and_note(dos_b)
         same_ep_events = dos_b / "dossiers" / ep_open.dossier_id / "episodes" / ep_open.p5_episode_id / "events"
         (same_ep_events / "ev_000_note_unavail.json").write_text(
@@ -2647,7 +2632,7 @@ def test_audit_1_historical_bad_note_and_corrupt_files_never_mask_revoke_or_allo
         assert ep_c2 is not None and ep_c2.hand_id == "hand_corrupt_hold" and ep_c2.phase == contracts.LifecyclePhase.TP_MANAGED
 
         (hand_c2 / "decision.json").write_text("{corrupt_decision_during_hold", encoding="utf-8")
-        _write_p5_event(dos_c, ep_id="episode_corrupt_hold", kind="AI_REVOKE", ts_ms=venue_c.server_time_ms)
+        _write_p5_event(dos_c, ep_id="episode_corrupt_hold", position=ep_c2, kind="AI_REVOKE", ts_ms=venue_c.server_time_ms)
         venue_c.set_book(
             "BTC-25NOV26-62000-P", bid="0.0080", bid_size="5.0", ask="0.0085", ask_size="5.0", mark_price="0.0083", max_price="0.05"
         )
@@ -2705,7 +2690,8 @@ def test_audit_2_slow_query_revoke_and_180s_decision_expiry_blocked_before_first
             else:
                 ep_sb = st.get_latest_episode()
                 assert ep_sb is not None and st.get_commands(ep_sb.episode_id) == []
-                assert ep_sb.exit_latched is True and ep_sb.phase == contracts.LifecyclePhase.CASHFLOW_SETTLED
+                assert not ep_sb.exit_latched and ep_sb.entry_halt_reason == "P5_PRE_ES_REVOKE_HALT"
+                assert ep_sb.phase == contracts.LifecyclePhase.CASHFLOW_SETTLED
         finally:
             st.close()
 
@@ -2813,8 +2799,8 @@ def test_ep_partial_or_full_fill_revoke_before_es_converges_without_duplicate_ep
         ep_a = st_a.get_latest_episode()
         assert ep_a is not None and ep_a.phase == contracts.LifecyclePhase.CASHFLOW_SETTLED
         assert ep_a.terminal_outcome == "EARLY_FLAT_SETTLED"
-        assert ep_a.exit_latch_reason == "AI_REVOKE"
-        assert ep_a.entry_closure_reason == "PREEMPTED_BY_AI_REVOKE"
+        assert not ep_a.exit_latched and ep_a.entry_halt_reason == "P5_PRE_ES_REVOKE_HALT"
+        assert ep_a.entry_closure_reason == "LONG_ONLY_ABORT:P5_PRE_ES_REVOKE_HALT"
         cmds_a = st_a.get_commands(ep_a.episode_id)
         assert [c.purpose for c in cmds_a] == ["EP", "LX"]
         assert not venue_a.get_positions()
@@ -2945,7 +2931,7 @@ def test_events_utf8_truncation_and_eacces_permission_error_fail_closed_without_
 
         ev_dir_u = dos_u / "dossiers" / ep_u.dossier_id / "episodes" / ep_u.p5_episode_id / "events"
         (ev_dir_u / "ev_001_bad_utf8.json").write_bytes(b'{"kind":"NOTE","msg":"\xe4\xb8')
-        _write_p5_event(dos_u, kind="AI_REVOKE", ts_ms=venue_u.server_time_ms)
+        _write_p5_event(dos_u, position=ep_u, kind="AI_REVOKE", ts_ms=venue_u.server_time_ms)
         venue_u.set_book(
             "BTC-25NOV26-62000-P", bid="0.0080", bid_size="5.0", ask="0.0085", ask_size="5.0", mark_price="0.0083", max_price="0.05"
         )
@@ -3118,7 +3104,7 @@ def test_real_p5_latest_dossier_contract_case_file_l1_and_ai_hold_unknown_recove
 
         # Verified AI_REVOKE unwinds cleanly to CASHFLOW_SETTLED
         venue.advance_time(5_000)
-        _write_p5_event(coord.dossier_root, dossier_id=dos_id, ep_id=p5_ep_id, kind="AI_REVOKE", ts_ms=venue.server_time_ms)  # type: ignore[arg-type]
+        _write_p5_event(coord.dossier_root, dossier_id=dos_id, ep_id=p5_ep_id, position=ep_exec, kind="AI_REVOKE", ts_ms=venue.server_time_ms)  # type: ignore[arg-type]
         _drive(coord, venue, short_inst, long_inst, n=6, dt_ms=500)
         ep_final = st.get_episode(ep_exec.episode_id)
         assert ep_final is not None and ep_final.phase == contracts.LifecyclePhase.CASHFLOW_SETTLED
@@ -3426,7 +3412,7 @@ def test_live_mainnet_write_paths_recovery_and_takeover(tmp_path: Path, monkeypa
         assert st2_re.get_episode(ep2.episode_id).phase == contracts.LifecyclePhase.TP_MANAGED  # type: ignore[union-attr]
 
         # Trigger AI_REVOKE -> cancels TP, then DISABLE_WRITES pauses writes & flags manual_takeover across restart
-        _write_p5_event(dos2, kind="AI_REVOKE", ts_ms=v2.server_time_ms)
+        _write_p5_event(dos2, position=ep2, kind="AI_REVOKE", ts_ms=v2.server_time_ms)
         dw_res = c2_re.handle_disable_writes("live_drill_stop", operator="op", now_ms=v2.server_time_ms)
         assert dw_res["writes_enabled"] is False
         assert dw_res["manual_takeover_required"] is True
@@ -3756,9 +3742,9 @@ def test_live_mainnet_spm_single_trial_dynamic_mreq_full_cycle_and_guards(tmp_pa
         # Trigger AI_REVOKE -> cancels TP -> buys back ES -> sells LX -> positions flat & settled
         _write_p5_event(
             dos_ok,
-            kind="AI_REVOKE",
+            position=ep_ok, kind="AI_REVOKE",
             dossier_id="Deribit_BTC_20261129T080000Z",
-            ts_ms=v_ok.server_time_ms,
+            ts_ms=max(v_ok.server_time_ms, ep_ok.created_at_ms, int(time.time() * 1000)),
         )
         for _ in range(5):
             v_ok.set_server_time(int(time.time() * 1000))
@@ -3863,9 +3849,9 @@ def test_live_mainnet_spm_single_trial_dynamic_mreq_full_cycle_and_guards(tmp_pa
         ws_ex["avail_override"] = D("0.0010")
         _write_p5_event(
             dos_ex,
-            kind="AI_REVOKE",
+            position=ep_ex, kind="AI_REVOKE",
             dossier_id="Deribit_BTC_20261129T080000Z",
-            ts_ms=v_ex.server_time_ms,
+            ts_ms=max(v_ex.server_time_ms, ep_ex.created_at_ms, int(time.time() * 1000)),
         )
         for _ in range(5):
             v_ex.set_server_time(int(time.time() * 1000))
@@ -3972,7 +3958,7 @@ def test_live_cutover_dedup_shadow_fence_and_persistent_auth(tmp_path: Path, mon
         assert ep1 is not None and ep1.decision_id and ep1.decision_sha256
 
         # Settle via AI_REVOKE
-        _write_p5_event(dos_root, ep_id="ep_dup_1", kind="AI_REVOKE", ts_ms=venue.server_time_ms)
+        _write_p5_event(dos_root, ep_id="ep_dup_1", position=ep1, kind="AI_REVOKE", ts_ms=venue.server_time_ms)
         venue.set_book("BTC-25NOV26-62000-P", bid="0.0080", bid_size="5.0", ask="0.0085", ask_size="5.0", mark_price="0.0083", max_price="0.05")
         _drive(coord, venue, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=6, dt_ms=500)
         assert st.get_episode(ep1.episode_id).cashflow_settled is True  # type: ignore[union-attr]
@@ -4134,7 +4120,7 @@ def test_contract_b_status_slot_occupancy_and_settled_ledger_generation(tmp_path
         _drive(coord, venue, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=4, dt_ms=50)
         ep2 = st.get_active_episode()
         assert ep2 is not None and ep2.hand_id == "hand_cb_2"
-        _write_p5_event(dos_root, ep_id="ep_cb_2", kind="AI_REVOKE", ts_ms=venue.server_time_ms)
+        _write_p5_event(dos_root, ep_id="ep_cb_2", position=ep2, kind="AI_REVOKE", ts_ms=venue.server_time_ms)
         venue.set_book("BTC-25NOV26-62000-P", bid="0.0080", bid_size="5.0", ask="0.0085", ask_size="5.0", mark_price="0.0083", max_price="0.05")
         _drive(coord, venue, "BTC-25NOV26-62000-P", "BTC-25NOV26-60000-P", n=6, dt_ms=500)
         assert st.get_episode(ep2.episode_id).cashflow_settled is True  # type: ignore[union-attr]

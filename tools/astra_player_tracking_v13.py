@@ -2679,6 +2679,7 @@ def _is_active_position_revoke(
     post_es: bool,
     live_gate_enforced: bool = False,
     condition_triggered: bool | None = None,
+    episode=None, origin=None, scope=None, now_ms=None,
 ) -> bool:
     if not _is_verified_revoke(record):
         return False
@@ -2686,14 +2687,32 @@ def _is_active_position_revoke(
     auth = body.get('revoke_authorization') if isinstance(body.get('revoke_authorization'), dict) else None
     act = body.get('shadow_action')
     if live_gate_enforced:
-        if act == 'REVOKE_ALIGNED':
-            if not bool(body.get('program_triggered')):
-                return False
-            if condition_triggered is not None and condition_triggered is not True:
-                return False
+        if not episode or not origin or not scope or now_ms is None:
+            return False
+        if __package__:
+            from . import astra_execution_coordinator_v1 as execution
         else:
-            if not (isinstance(auth, dict) and auth.get('version') == 'live_revoke_auth@1' and auth.get('authorized') is True):
+            import astra_execution_coordinator_v1 as execution
+        if not origin.get('hand_id') or not origin.get('condition_sha256'):
+            return False
+        ids = dict(dossier_id=episode.parent.parent.name, hand_id=origin['hand_id'],
+                   p5_episode_id=episode.name, condition_sha256=origin['condition_sha256'])
+        if act == 'REVOKE_ALIGNED':
+            if not body.get('program_triggered') or not condition_triggered:
                 return False
+            checks = execution._scan_episode_events(episode / 'events', **ids)['mechanical_checks']
+            decision_time = body.get('decided_at_ms') or record.get('recorded_at_ms') or 0
+            condition_triggered = any(recorded <= min(decision_time, now_ms) for _, _, recorded in checks)
+        ok, _, granted_scope, exec_id, _ = execution._authorize_revoke_event_for_hand(
+            {'body': body}, cond_triggered=bool(condition_triggered), **ids)
+        if not ok:
+            return False
+        if granted_scope != 'MECHANICAL_M1':
+            if exec_id and exec_id != scope.get('exec_episode_id'):
+                return False
+            if granted_scope == 'PRE_ES_ENTRY':
+                return scope['position_scope'] in {'PRE_ENTRY_NO_ES', 'PRE_ES_CONFIRMED', 'PRE_ES_INFLIGHT'}
+            return scope['position_scope'] == 'POST_ES_POSITION' and granted_scope == 'POST_ES_POSITION'
     if post_es and isinstance(auth, dict) and auth.get('scope') == 'PRE_ES_ENTRY':
         return False
     return True
@@ -2831,6 +2850,7 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
                 post_es=post_es_now,
                 live_gate_enforced=live_gate_enforced,
                 condition_triggered=cond_triggered_now,
+                episode=episode, origin=origin, scope=exec_scope_info, now_ms=at,
             )
         ),
         None,
@@ -3136,6 +3156,7 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
                         post_es=post_es_now,
                         live_gate_enforced=live_gate_enforced,
                         condition_triggered=cond_triggered_now,
+                        episode=episode, origin=origin, scope=exec_scope_info, now_ms=at,
                     )
                     o_eff_verdict = o_parsed['verdict'] if (o_active_revoke or o_parsed['verdict'] != 'REVOKE') else None
                     prior_state = _call_with_supported_kwargs(
@@ -3170,6 +3191,7 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
                     post_es=post_es_now,
                     live_gate_enforced=live_gate_enforced,
                     condition_triggered=cond_triggered_now,
+                    episode=episode, origin=origin, scope=exec_scope_info, now_ms=at,
                 )
                 rec_verdict = completed['verdict'] if (rec_verified_revoke or completed['verdict'] != 'REVOKE') else None
                 rec_post_touch = bool(completed.get('touch_status') == 'CONFIRMED_TOUCHED')
@@ -3573,6 +3595,7 @@ def evaluate_hold_management(d, hand, exported, *, archive_root=None, index_path
                 post_es=post_es_now,
                 live_gate_enforced=live_gate_enforced,
                 condition_triggered=prog_triggered,
+                episode=episode, origin=origin, scope=exec_scope_info, now_ms=d.clock(),
             )
             effective_verdict = parsed['verdict'] if (active_complete_revoke or parsed['verdict'] != 'REVOKE') else None
             if fresh_state.get('inflight') and fresh_state.get('inflight_started_at_ms') == dispatch_started_ms:
@@ -4555,6 +4578,7 @@ def sync(d, hand, service, *, index_path=None, check_due=False, archive_root=Non
                 post_es=post_es_sync,
                 live_gate_enforced=live_gate_enforced,
                 condition_triggered=cond_triggered_sync,
+                episode=episode, origin=link_record["origin"], scope=sync_scope, now_ms=at_sync,
             )
         ),
         None,

@@ -78,6 +78,8 @@ def test_lifecycle_reads_and_levels():
         m = model(s[key], fixture=True)
         assert (m["stage"]["key"], m["level"]) == (stage, level), key
     assert "结果未知" in model(s["unknown"], fixture=True)["strip"]
+    s["revoke"]["active_episode"]["exit_latch_reason"] = "M1_MECHANICAL"
+    assert model(s["revoke"], fixture=True)["stage"]["text"] == "M1 机械退出中"
     assert model(s["settled"], fixture=True)["last"]["terminal_outcome"] == "EXPIRY_SETTLED"
 
 

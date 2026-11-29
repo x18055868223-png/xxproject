@@ -61,6 +61,36 @@ def identity(prefix, *values):
     return prefix + '_' + sha(encode(values))[:24]
 
 
+def mechanical_condition_binding(episode, frozen):
+    """Recover the accepted plan digest and its exact T0 freeze, including pre-seal dossiers."""
+    meta = read(episode / 'episode.json')
+    if meta.get('episode_id') != episode.name:
+        return None
+    hand = episode.parent.parent / 'hands' / key(meta['hand_id'])
+    binding = dict(dossier_id=episode.parent.parent.name, hand_id=hand.name, p5_episode_id=episode.name)
+    if 'frozen_condition_sha256' in meta:
+        if sha(encode(frozen)) != meta['frozen_condition_sha256']:
+            return None
+        return dict(binding, condition_sha256=meta['condition_sha256'])
+    if not (hand / 'tracking' / 'request.json').is_file():
+        return None
+    if __package__:
+        from . import astra_player_tracking_v13 as tracking
+    else:
+        import astra_player_tracking_v13 as tracking
+    try:
+        proof, request = tracking.request_proof(hand)
+        origin = proof['origin']
+        t0 = read(hand / 'tracking' / 't0' / 'identity.json')
+        point = read(hand / 'tracking' / 't0' / 'point.json')
+        expected = tracking.condition_at_t0(proof, request['condition'], point['candidate']['snapshot'], t0['locked_at_ms'])
+        if origin['dossier_episode_id'] == episode.name and expected == frozen:
+            return dict(binding, condition_sha256=origin['condition_sha256'])
+    except (ValueError, OSError, KeyError, TypeError):
+        pass
+    return None
+
+
 def key(value):
     if not re.fullmatch(r'[a-zA-Z0-9_@-]{1,90}', value):
         raise ValueError('invalid record key')
@@ -1172,7 +1202,8 @@ class Dossiers:
             if read(target / 'condition.json') != frozen or read(target / 'entry_source.json') != entry_path:
                 raise ValueError('existing episode has different frozen condition')
             return target
-        publish(target, {'episode.json': encode(dict(episode_id=episode, hand_id=hand.name, side=side,
+        seal = dict(condition_sha256=origin['condition_sha256'], frozen_condition_sha256=sha(encode(frozen))) if tracking else {}
+        publish(target, {'episode.json': encode(dict(episode_id=episode, hand_id=hand.name, side=side, **seal,
                         recorded_at_ms=self.clock(), mode='SHADOW_DECISION', decision=decision['attempt_id'])),
                          'condition.json': encode(frozen), 'entry_source.json': encode(entry_path)})
         return target
@@ -1207,7 +1238,8 @@ class Dossiers:
             raise ValueError('future or invalid check cutoff')
         frozen = episode / 'condition.json'
         # Save only samples used by the checker. Post-check ticks are never part of this event.
-        entry = read(frozen)['entry_at_ms']
+        frozen_record = read(frozen)
+        entry = frozen_record['entry_at_ms']
         supplied = path.get('points')
         if isinstance(supplied, list) and all(isinstance(p, (list, tuple)) and len(p) == 2 and type(p[0]) is int for p in supplied):
             supplied = [p for p in supplied if entry < p[0] <= tick]
@@ -1220,8 +1252,17 @@ class Dossiers:
             if compare.get('pin_price_changed') or compare.get('new_neighborhood_events'):
                 self.event(episode, identity('review', tick, ard), 'REVIEW_REQUIRED', {'comparison': compare, 'facts': ard},
                            observed=tick, available=available)
-        return self.event(episode, identity('check', tick, used, available), kind,
-                          {'result': result, 'path_used': used}, observed=tick, available=available)
+        body = {'result': result, 'path_used': used}
+        event_id = identity('check', tick, used, available)
+        if kind == 'CONDITION_TRIGGERED' and 'confirmation_excerpt' in frozen_record:
+            # Existing checks are append-only. Old receipts remain readable through their saved path.
+            if (episode / 'events' / (event_id + '.json')).is_file():
+                return self.event(episode, event_id, kind, body, observed=tick, available=available)
+            binding = mechanical_condition_binding(episode, frozen_record)
+            if binding:
+                body['mechanical_condition'] = binding
+                event_id = identity('check', tick, used, available, result, binding)
+        return self.event(episode, event_id, kind, body, observed=tick, available=available)
 
     def settle(self, expiry, delivery, path=None, *, fixture=False, management=None, supersedes=None, reason=None):
         folder = self.path(expiry)

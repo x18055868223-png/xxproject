@@ -20,6 +20,7 @@ const OUTCOME_CN = {
 };
 
 const EXIT_CN = {
+  M1_MECHANICAL: "M1 机械保护",
   AI_REVOKE: "AI 牌手 REVOKE",
   OPERATOR_EXIT_ALL: "人工强制退出",
   NAKED_SHORT_BREACH: "保护不足纠错退出",
@@ -222,6 +223,7 @@ function stageOf(ep, nowMs, takeover, cmds = []) {
   if (takeover) return { key: "takeover", text: "已停写 · 风险未解除", tone: "unfit" };
   if (ep.exit_latched && shortOpen) {
     const who = ep.exit_latch_reason === "AI_REVOKE" ? "REVOKE 退出中"
+      : ep.exit_latch_reason === "M1_MECHANICAL" ? "M1 机械退出中"
       : ep.exit_latch_reason === "OPERATOR_EXIT_ALL" ? "强制退出中" : "纠错退出中";
     return { key: "exit", text: who, tone: "unfit" };
   }

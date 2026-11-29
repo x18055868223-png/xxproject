@@ -1,4 +1,4 @@
-"""Pure deterministic execution policy engine (zero I/O, zero globals, live-exec-behavior@1.2.0)."""
+"""Pure deterministic execution policy engine (zero I/O, zero globals, live-exec-behavior@1.3.0)."""
 
 from __future__ import annotations
 
@@ -100,11 +100,32 @@ _VALID_LINK_STATES = {"SHADOW_LOCK_CREATED", "ALREADY_LINKED"}
 _TERMINAL_VENUE_ORDER_STATES = {"filled", "cancelled", "rejected"}
 
 
+def _matches_frozen_condition(episode, contract, digest):
+    if (not digest or not episode.contract_hash or contract.hand_id != episode.hand_id
+            or contract.dossier_id != episode.dossier_id or contract.episode_id != episode.p5_episode_id):
+        return False
+    return episode.contract_hash == compute_contract_hash(
+        dossier_id=episode.dossier_id, hand_id=episode.hand_id, p5_episode_id=episode.p5_episode_id,
+        decision_sha256=episode.decision_sha256 or contract.decision_sha256, condition_sha256=digest,
+        short_instrument=episode.short_instrument, long_instrument=episode.long_instrument, expiry_ms=episode.expiry_ms,
+    )
+
+
+def mechanical_condition_active(episode, contract, now_ms):
+    if episode.entry_halt_reason == "M1_MECHANICAL":
+        return True
+    return contract is not None and any(
+        episode.created_at_ms <= recorded <= now_ms
+        and 0 < observed <= recorded and observed >= episode.decided_at_ms and observed < episode.expiry_ms
+        and _matches_frozen_condition(episode, contract, digest)
+        for digest, observed, recorded in contract.mechanical_checks
+    )
+
+
 def classify_p5_revoke_for_episode(
     p5_contract: P5DecisionContract | None,
     episode: EpisodeState | None,
     *,
-    has_es_exposure: bool | None = None,
     p5_condition_triggered: bool = False,
 ) -> tuple[str, str | None]:
     """Single authoritative revoke consumer returning ('EXIT'|'HALT_ENTRY_ONLY'|'NONE', reason)."""
@@ -146,12 +167,12 @@ def classify_p5_revoke_for_episode(
                     and p5_contract.revoke_condition_sha256 == p5_contract.condition_sha256
                 )
         elif identity_ok and act in {"REVOKE_DISCRETIONARY", "REVOKE_PRE_ES_ENTRY"}:
-            # Degraded read still enforces non-empty frozen condition hash and exec_episode_id below.
-            identity_ok = bool(p5_contract.revoke_condition_sha256)
+            # Compare the authorization digest with the contract persisted at admission.
+            identity_ok = _matches_frozen_condition(episode, p5_contract, p5_contract.revoke_condition_sha256)
 
     if act == "REVOKE_ALIGNED":
         if identity_ok and cond_trig:
-            return ("HALT_ENTRY_ONLY", "P5_ALREADY_REVOKED") if episode is None else ("EXIT", "AI_REVOKE")
+            return ("HALT_ENTRY_ONLY", "P5_ALREADY_REVOKED" if episode is None else "P5_CONDITION_TRIGGERED")
         return ("HALT_ENTRY_ONLY", "P5_ALREADY_REVOKED" if episode is None else "P5_UNVERIFIED_REVOKE_HALT")
 
     if act == "REVOKE_DISCRETIONARY":
@@ -175,8 +196,6 @@ def classify_p5_revoke_for_episode(
             return ("HALT_ENTRY_ONLY", "P5_ALREADY_REVOKED")
         exec_match = (not p5_contract.revoke_exec_episode_id) or (p5_contract.revoke_exec_episode_id == episode.episode_id)
         if identity_ok and scope == "PRE_ES_ENTRY" and exec_match:
-            if has_es_exposure is False:
-                return ("EXIT", "AI_REVOKE")
             return ("HALT_ENTRY_ONLY", "P5_PRE_ES_REVOKE_HALT")
         return ("HALT_ENTRY_ONLY", "P5_UNVERIFIED_REVOKE_HALT")
 
@@ -236,11 +255,6 @@ def check_new_exposure_permission(
     revoke_kind, revoke_reason = classify_p5_revoke_for_episode(
         p5_contract,
         episode,
-        has_es_exposure=(
-            bool(reserved_short_btc > ZERO)
-            if episode is not None
-            else False
-        ),
         p5_condition_triggered=p5_condition_triggered,
     )
     if revoke_kind == "EXIT":
@@ -1089,7 +1103,7 @@ def evaluate_step(
     foreign_event_uids: Collection[str] = (),
     foreign_order_ids: Collection[str] = (),
 ) -> StepResult:
-    """Single deterministic control-step transition (live-exec-behavior@1.2.0)."""
+    """Single deterministic control-step transition (live-exec-behavior@1.3.0)."""
     alerts: list[str] = list(episode.alerts)
     notes: list[str] = []
 
@@ -1188,7 +1202,6 @@ def evaluate_step(
     reserved_es_rem = sum((c.reserved_remaining for c in es_cmds if c.is_open_or_unknown), ZERO)
     pending_ep_rem = sum((c.reserved_remaining for c in ep_cmds if c.is_open_or_unknown), ZERO)
     pending_lx_rem = sum((c.reserved_remaining for c in lx_cmds if c.is_open_or_unknown), ZERO)
-    pending_tp_rem = sum((c.reserved_remaining for c in tp_cmds if c.is_open_or_unknown), ZERO)
     pending_rx_rem = sum((c.reserved_remaining for c in rx_cmds if c.is_open_or_unknown), ZERO)
 
     ep_cmd_filled = sum((c.filled_amount for c in ep_cmds), ZERO)
@@ -1237,21 +1250,16 @@ def evaluate_step(
     if p5_contract is not None and p5_contract.hold_review_llm_unavailable:
         alerts.append("HOLD_REVIEW_LLM_UNAVAILABLE")
 
-    has_es_exposure = bool(
-        es_filled > ZERO
-        or short_qty > ZERO
-        or es_cmd_filled > ZERO
-        or any(c.is_open_or_unknown for c in es_cmds)
-    )
     revoke_kind, revoke_reason = classify_p5_revoke_for_episode(
         p5_contract,
         episode,
-        has_es_exposure=has_es_exposure,
         p5_condition_triggered=p5_condition_triggered,
     )
-    p5_revoked = (revoke_kind == "EXIT")
+    m1_active = mechanical_condition_active(episode, p5_contract, now_ms)
+    # A model's alignment describes its answer. Only the native M1 receipt grants the mechanical exit.
+    p5_revoked = revoke_kind == "EXIT"
     pre_es_revoke_halt = (revoke_kind == "HALT_ENTRY_ONLY" and revoke_reason == "P5_PRE_ES_REVOKE_HALT")
-    if p5_contract and p5_contract.revoked and not p5_revoked:
+    if p5_contract and p5_contract.revoked and not p5_revoked and not m1_active:
         if pre_es_revoke_halt:
             alerts.append("P5_PRE_ES_REVOKE_HALT_NO_POSITION_EXIT")
         else:
@@ -1262,11 +1270,16 @@ def evaluate_step(
     exit_latch_reason = episode.exit_latch_reason
     exit_started_at_ms = episode.exit_started_at_ms
 
+    own_short_remaining = max(es_filled, es_cmd_filled, episode.matched_qty_btc) - max(close_short_filled, close_cmd_filled)
     if not exit_latched:
         if operator_exit_all:
             exit_latched = True
             exit_latch_reason = "OPERATOR_EXIT_ALL"
             exit_started_at_ms = exit_started_at_ms if exit_started_at_ms is not None else now_ms
+        elif m1_active and own_short_remaining > ZERO:
+            exit_latched = True
+            exit_latch_reason = "M1_MECHANICAL"
+            exit_started_at_ms = now_ms
         elif p5_revoked:
             exit_latched = True
             exit_latch_reason = "AI_REVOKE"
@@ -1285,9 +1298,13 @@ def evaluate_step(
         or writes_disabled
         or (not capital_auth.entry_armed)
         or pre_es_revoke_halt
+        or m1_active
     )
     entry_halt_reason = episode.entry_halt_reason
-    if exit_latched and not entry_halt_reason:
+    if m1_active and not episode.exit_latched:
+        # Persist the verified condition even while an ES cancel / fill is unresolved.
+        entry_halt_reason = "M1_MECHANICAL"
+    elif exit_latched and not entry_halt_reason:
         entry_halt_reason = exit_latch_reason
     elif pre_es_revoke_halt and not entry_halt_reason:
         entry_halt_reason = "P5_PRE_ES_REVOKE_HALT"
@@ -1522,9 +1539,9 @@ def evaluate_step(
                 short_spec is not None
                 and short_qty > ZERO
                 and not entry_cmds_open_or_unknown
-                and pending_tp_rem == ZERO
+                and not close_trades_lagging
+                and not any(c.is_open_or_unknown for c in tp_cmds)
                 and pending_rx_rem == ZERO
-                and not has_unknown_tp
                 and not has_unknown_rx
                 and venue_now_ms < (episode.expiry_ms - config.rx_submit_cutoff_ms)
             )
@@ -1542,6 +1559,8 @@ def evaluate_step(
                         if (close_short_filled > ZERO and not es_trades_lagging and not close_trades_lagging)
                         else short_qty
                     )
+                    if exit_latch_reason == "M1_MECHANICAL":
+                        eff_rx_short_qty = min(eff_rx_short_qty, max(ZERO, own_short_remaining))
                     buy_qty = quant_qty(eff_rx_short_qty - pending_rx_rem, short_spec.min_trade_amount)
                     if buy_qty >= short_spec.min_trade_amount:
                         if (

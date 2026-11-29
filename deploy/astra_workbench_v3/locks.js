@@ -132,6 +132,7 @@ function liveSettledLabel(le) {
   const outcome = String(le.terminal_outcome || "").toUpperCase();
   if (exit === "TP_FILLED_AND_EXPIRY_SETTLED") return "已结清 · 止盈及到期";
   if (exit === "TP_FILLED_EARLY_EXIT" || exit === "TP" || exit === "TP_FILLED" || exit === "EARLY_FLAT_TP") return "已结清 · 止盈";
+  if (exit === "M1_MECHANICAL_EXIT") return "已结清 · M1 机械退出";
   if (exit === "AI_REVOKE_EXIT" || latch === "AI_REVOKE" || exit === "AI_REVOKE") return "已结清 · REVOKE";
   if (exit === "OPERATOR_EXIT_ALL" || latch === "OPERATOR_EXIT_ALL") return "已结清 · 强平";
   if (exit === "NAKED_SHORT_BREACH_EXIT" || latch === "NAKED_SHORT_BREACH") return "已结清 · 纠错退出";
@@ -152,6 +153,7 @@ function episodeState(e) {
     const shortOpen = (numOrNull(le.short_pos_btc) || 0) !== 0 || le.short_liability_cleared === false;
     if (le.exit_latched && shortOpen && !le.short_liability_cleared) {
       const text = le.exit_latch_reason === "AI_REVOKE" ? "REVOKE 退出中"
+        : le.exit_latch_reason === "M1_MECHANICAL" ? "M1 机械退出中"
         : le.exit_latch_reason === "OPERATOR_EXIT_ALL" ? "强平退出中" : "退出中";
       return { text, tone: "bad", why: "" };
     }

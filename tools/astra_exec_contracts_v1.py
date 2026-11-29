@@ -1,4 +1,4 @@
-"""Exact execution contracts, Decimal math, stepped ticks, and fee/risk primitives (live-exec-behavior@1.2.0)."""
+"""Exact execution contracts, Decimal math, stepped ticks, and fee/risk primitives (live-exec-behavior@1.3.0)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import json
 from typing import Any, Collection, Mapping, Sequence
 
 CONTRACT_SCHEMA = "astra_exec_contract@1.2.0"
-BEHAVIOR_SPEC_VERSION = "live-exec-behavior@1.2.0"
+BEHAVIOR_SPEC_VERSION = "live-exec-behavior@1.3.0"
 
 SAT = Decimal("0.00000001")
 ZERO = Decimal("0")
@@ -621,7 +621,7 @@ def parse_order_label(label: str) -> dict[str, Any] | None:
 
 @dataclass(frozen=True)
 class ExecConfig:
-    """Frozen live-exec-behavior@1.2.0 execution parameters (offline/Testnet candidates, not P4 sign-off)."""
+    """Frozen live-exec-behavior@1.3.0 execution parameters (offline/Testnet candidates, not P4 sign-off)."""
 
     version: str = "exec-config@3.0.0"
     request_valid_window_ms: int = 5_000
@@ -945,6 +945,8 @@ class P5DecisionContract:
     shadow_terminal_excluded: bool = False
     facts_readable: bool = True
     read_error: str | None = None
+    # (frozen condition hash, observation time, publication time) from native checker receipts.
+    mechanical_checks: tuple[tuple[str, int, int], ...] = ()
 
 
 @dataclass(frozen=True)

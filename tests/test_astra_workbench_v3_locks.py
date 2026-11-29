@@ -583,7 +583,7 @@ def test_live_tracking_filters_counts_list_and_detail_states():
                     "realized_pnl_btc": 0.00018 if i < 6 else 0.0,
                     "unrealized_mark_pnl_btc": -0.00002 if i == 6 else 0.0,
                     "unrealized_executable_pnl_btc": -0.00004 if i == 6 else 0.0,
-                    "actual_exit_reason": "TP" if i < 5 else ("EXPIRY_SETTLED" if i == 5 else None),
+                    "actual_exit_reason": {3: "M1_MECHANICAL_EXIT", 5: "EXPIRY_SETTLED", 6: None}.get(i, "TP"),
                     "terminal_outcome": "EXPIRY_SETTLED" if i == 5 else ("EARLY_FLAT_SETTLED" if i < 5 else None),
                     "valuation": {"preferred_basis": "MARK", "stale": False, "valuation_asof_ms": T0 + 2000},
                 },
@@ -627,6 +627,8 @@ def test_live_tracking_filters_counts_list_and_detail_states():
     assert "已结清 · 到期" in by_id["lock-lce_live_5"]["state"]
     assert "+0.00018 BTC" in by_id["lock-lce_live_5"]["outcome"] and "已实现" in by_id["lock-lce_live_5"]["outcome"]
     assert "已结清 · 止盈" in by_id["lock-lce_live_4"]["state"]
+    assert "已结清 · M1 机械退出" in by_id["lock-lce_live_3"]["state"]
+    assert "AI · HOLD" in by_id["lock-lce_live_3"]["state"]
 
     # Detail states: (a) Active TP with real_pnl_aligned series + scaled payoff, (b) EP-only partial fill, (c) Missing/stale valuation, (d) Synthesized exec_* settled
     live_tp_detail = {

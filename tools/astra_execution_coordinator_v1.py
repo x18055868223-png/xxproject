@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, replace
-from decimal import Decimal
+from decimal import Decimal, DecimalException
 import hashlib
 import hmac
 import http.client
@@ -23,6 +23,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
 
 if __package__:
+    from . import astra_player_dossier_v1 as player_dossier
     from .astra_exec_contracts_v1 import (
         ALLOWED_MODES,
         BEHAVIOR_SPEC_VERSION,
@@ -67,10 +68,12 @@ if __package__:
         _entry_capital_and_margin_ok,
         check_new_exposure_permission,
         classify_p5_revoke_for_episode,
+        mechanical_condition_active,
         evaluate_step,
     )
     from .astra_exec_store_v1 import ExecutionStore
 else:
+    import astra_player_dossier_v1 as player_dossier
     from astra_exec_contracts_v1 import (
         ALLOWED_MODES,
         BEHAVIOR_SPEC_VERSION,
@@ -115,6 +118,7 @@ else:
         _entry_capital_and_margin_ok,
         check_new_exposure_permission,
         classify_p5_revoke_for_episode,
+        mechanical_condition_active,
         evaluate_step,
     )
     from astra_exec_store_v1 import ExecutionStore
@@ -1253,17 +1257,22 @@ def _authorize_revoke_event_for_hand(
         exec_ep = str(auth.get("exec_episode_id") or "").strip() or None
         if scope == "POST_ES_POSITION" and path == "POST_ES_DISCRETIONARY":
             tw = auth.get("touch_witness")
-            es_fill_ms = _opt_int_ms(auth.get("es_fill_at_ms"))
-            tw_ts = _opt_int_ms(tw.get("timestamp_ms")) if isinstance(tw, Mapping) else None
-            tw_px = opt_dec(tw.get("price_usd")) if isinstance(tw, Mapping) else None
+            try:
+                es_fill_ms = _opt_int_ms(auth.get("es_fill_at_ms"))
+                tw_ts = _opt_int_ms(tw.get("timestamp_ms")) if isinstance(tw, Mapping) else None
+                tw_px = opt_dec(tw.get("price_usd")) if isinstance(tw, Mapping) else None
+            except (DecimalException, TypeError, ValueError):
+                return False, "REVOKE_UNVERIFIED_ATTRIBUTION", "UNVERIFIED", None, None
             if (
                 auth.get("touch_status") != "CONFIRMED_TOUCHED"
                 or tw_ts is None
                 or tw_ts <= 0
                 or tw_px is None
+                or not tw_px.is_finite()
                 or tw_px <= ZERO
                 or es_fill_ms is None
                 or es_fill_ms <= 0
+                or tw_ts < es_fill_ms
                 or not exec_ep
             ):
                 return False, "REVOKE_UNVERIFIED_ATTRIBUTION", "UNVERIFIED", None, None
@@ -1280,6 +1289,47 @@ def _path_exists_safe(path: Path) -> bool:
         return path.exists()
     except OSError:
         return True
+
+
+def _mechanical_check_receipt(ev, path, dossier_id, hand_id, p5_episode_id):
+    """Accept only the fixed-clock check writer, independently of AI review events."""
+    observed, available, recorded = (ev.get(k) for k in ("observed_at_ms", "available_at_ms", "recorded_at_ms"))
+    body = ev.get("body")
+    if (not isinstance(body, dict) or ev.get("episode_id") != p5_episode_id
+            or ev.get("scope") != "AFTER_ENTRY_OR_UNCLOCKED" or ev.get("mode") != "SHADOW_ONLY"
+            or any(type(t) is not int for t in (observed, available, recorded))
+            or not 0 < observed <= available <= recorded):
+        return None
+    result, used = body.get("result"), body.get("path_used")
+    if (not isinstance(result, dict) or result.get("status") != "triggered"
+            or result.get("check_at_ms") != observed or not isinstance(used, dict)
+            or ev.get("event_id") != path.stem):
+        return None
+    binding = body.get("mechanical_condition")
+    frozen_path = path.parent.parent / "condition.json"
+    if binding is None:
+        # Original native checker records predate the inline binding. Authenticate against their frozen input.
+        frozen = _read_json_optional(frozen_path)
+        meta = _read_json_optional(frozen_path.with_name("episode.json"))
+        if (path.stem != player_dossier.identity("check", observed, used, available)
+                or not isinstance(meta, dict) or meta.get("hand_id") != hand_id or meta.get("episode_id") != p5_episode_id
+                or not isinstance(frozen, dict) or "confirmation_excerpt" not in frozen
+                or player_dossier.condition.check_condition(frozen_path, used, observed) != result):
+            return None
+        binding = player_dossier.mechanical_condition_binding(path.parent.parent, frozen)
+        if not binding or binding.get("hand_id") != hand_id:
+            return None
+        digest = binding["condition_sha256"]
+    else:
+        if (not isinstance(binding, dict)
+                or path.stem != player_dossier.identity("check", observed, used, available, result, binding)
+                or binding.get("dossier_id") != dossier_id
+                or binding.get("hand_id") != hand_id or binding.get("p5_episode_id") != p5_episode_id):
+            return None
+        digest = binding.get("condition_sha256")
+    if not isinstance(digest, str) or len(digest) != 64:
+        return None
+    return digest, observed, recorded
 
 
 def _scan_episode_events(
@@ -1299,6 +1349,7 @@ def _scan_episode_events(
     rev_exec_ep_id: str | None = None
     rev_cond_sha: str | None = None
     unverified_rev_act: str | None = None
+    mechanical_checks = []
     cond_triggered = False
     cond_triggered_at: int | None = None
     shadow_exited = False
@@ -1354,6 +1405,9 @@ def _scan_episode_events(
                     )
                     latest_valid_review_ts = max(latest_valid_review_ts, ev_ts)
                 elif kind == "CONDITION_TRIGGERED":
+                    receipt = _mechanical_check_receipt(ev, p, dossier_id, hand_id, p5_episode_id)
+                    if receipt and (not condition_sha256 or receipt[0] == condition_sha256):
+                        mechanical_checks.append(receipt)
                     cond_triggered = True
                     obs_ts = (
                         _opt_int_ms(ev.get("observed_at_ms"))
@@ -1399,7 +1453,7 @@ def _scan_episode_events(
                 hand_id=hand_id,
                 p5_episode_id=p5_episode_id,
                 condition_sha256=condition_sha256,
-                cond_triggered=cond_triggered,
+                cond_triggered=any(recorded <= ev_ts for _, _, recorded in mechanical_checks),
             )
             if ok_auth:
                 rev_candidates.append((ev_ts, fname, ev, norm_act, auth_scope, auth_exec_ep, auth_csha))
@@ -1434,6 +1488,7 @@ def _scan_episode_events(
         "revoke_auth_scope": rev_auth_scope,
         "revoke_exec_episode_id": rev_exec_ep_id,
         "revoke_condition_sha256": rev_cond_sha,
+        "mechanical_checks": tuple(mechanical_checks),
         "condition_triggered": cond_triggered,
         "condition_triggered_at_ms": cond_triggered_at,
         "hold_review_llm_unavailable": hold_llm_unavail,
@@ -1508,6 +1563,7 @@ def _degraded_contract_from_events(
         revoke_auth_scope=ev_info["revoke_auth_scope"],
         revoke_exec_episode_id=ev_info["revoke_exec_episode_id"],
         revoke_condition_sha256=ev_info["revoke_condition_sha256"],
+        mechanical_checks=ev_info.get("mechanical_checks", ()),
         condition_triggered=bool(ev_info["condition_triggered"]),
         condition_triggered_at_ms=ev_info["condition_triggered_at_ms"],
         hold_review_llm_unavailable=bool(ev_info["hold_review_llm_unavailable"]),
@@ -1729,6 +1785,7 @@ def _parse_single_hand_contract(
         revoke_auth_scope=ev_info["revoke_auth_scope"],
         revoke_exec_episode_id=ev_info["revoke_exec_episode_id"],
         revoke_condition_sha256=ev_info["revoke_condition_sha256"],
+        mechanical_checks=ev_info.get("mechanical_checks", ()),
         condition_triggered=bool(ev_info["condition_triggered"]),
         condition_triggered_at_ms=ev_info["condition_triggered_at_ms"],
         hold_review_llm_unavailable=bool(ev_info["hold_review_llm_unavailable"]),
@@ -1866,6 +1923,13 @@ def derive_actual_exit_reason(ep: EpisodeState, ledger: Mapping[str, Any]) -> st
         or (ep.entry_closure_reason and ep.entry_closure_reason.startswith("ABORTED_ZERO_FILL"))
     ):
         return "ENTRY_ABORTED_ZERO_FILL"
+    if ep.exit_latch_reason == "M1_MECHANICAL":
+        if ep.cashflow_settled and not any(t.get("purpose") == "RX" for t in trades):
+            if ep.terminal_outcome == "EXPIRY_SETTLED":
+                return "TP_FILLED_AND_EXPIRY_SETTLED" if tp_filled else "NATURAL_EXPIRY_SETTLED"
+            if tp_filled:
+                return "TP_FILLED_EARLY_EXIT"
+        return "M1_MECHANICAL_EXIT"
     if ep.exit_latch_reason == "AI_REVOKE":
         return "AI_REVOKE_EXIT"
     if ep.operator_exit_all or ep.exit_latch_reason == "OPERATOR_EXIT_ALL":
@@ -2469,17 +2533,8 @@ class ExecutionCoordinator:
                 pending_lx = sum((c.reserved_remaining for c in cmds_cur if c.purpose == "LX" and c.is_open_or_unknown), ZERO)
                 avail_prot = max(ZERO, prot_pos - pending_lx)
                 res_short = short_qty + pending_es
-                has_es_exp_send = bool(
-                    ep_cur.matched_qty_btc > ZERO
-                    or short_qty > ZERO
-                    or any((c.filled_amount > ZERO or c.is_open_or_unknown) for c in cmds_cur if c.purpose == "ES")
-                )
-                rev_kind_send, _rev_reason_send = classify_p5_revoke_for_episode(
-                    p5c_send,
-                    ep_cur,
-                    has_es_exposure=has_es_exp_send,
-                )
-                verified_revoke_now = (rev_kind_send == "EXIT")
+                rev_kind_send, _ = classify_p5_revoke_for_episode(p5c_send, ep_cur)
+                exit_pending = rev_kind_send == "EXIT" or mechanical_condition_active(ep_cur, p5c_send, send_now_ms)
 
                 if purpose in {"EP", "ES"}:
                     perm_send = check_new_exposure_permission(
@@ -2517,20 +2572,20 @@ class ExecutionCoordinator:
                     if (
                         self._pending_exit_all > 0
                         or ep_cur.exit_latched
-                        or verified_revoke_now
+                        or exit_pending
                         or short_qty <= ZERO
                         or est_srv_ms >= (ep_cur.expiry_ms - self.config.tp_submit_cutoff_ms)
                     ):
-                        if verified_revoke_now and not ep_cur.exit_latched:
+                        if exit_pending and not ep_cur.exit_latched:
                             did_sync_venue_op = True
                         continue
                 elif purpose == "LX":
                     if (
-                        ((self._pending_exit_all > 0 or ep_cur.exit_latched or verified_revoke_now) and not ep_cur.short_liability_cleared)
+                        ((self._pending_exit_all > 0 or ep_cur.exit_latched or exit_pending) and not ep_cur.short_liability_cleared)
                         or est_srv_ms >= (ep_cur.expiry_ms - self.config.lx_submit_cutoff_ms)
                         or not _book_fresh_ok(facts.long_book, send_now_ms, self.config.max_book_fetch_age_ms)
                     ):
-                        if verified_revoke_now and not ep_cur.exit_latched:
+                        if exit_pending and not ep_cur.exit_latched:
                             did_sync_venue_op = True
                         continue
                 elif purpose == "RX":
@@ -3922,17 +3977,11 @@ class ExecutionCoordinator:
             p5_episode_id=active.p5_episode_id,
         )
         if p5c is not None:
-            active_cmds = self.store.get_commands(active.episode_id)
-            has_es_exp_poll = bool(
-                active.matched_qty_btc > ZERO
-                or any((c.filled_amount > ZERO or c.is_open_or_unknown) for c in active_cmds if c.purpose == "ES")
-            )
-            rev_kind_poll, _ = classify_p5_revoke_for_episode(
-                p5c,
-                active,
-                has_es_exposure=has_es_exp_poll,
-            )
-            verified_revoke = (rev_kind_poll == "EXIT")
+            revoke_kind, _ = classify_p5_revoke_for_episode(p5c, active)
+            verified_revoke = revoke_kind == "EXIT"
+            if (not active.exit_latched and active.entry_halt_reason != "M1_MECHANICAL"
+                    and mechanical_condition_active(active, p5c, now_ms)):
+                return True
             if (verified_revoke and not active.exit_latched) or (
                 (p5c.condition_triggered or p5c.revoked or not p5c.facts_readable)
                 and not active.entry_closed

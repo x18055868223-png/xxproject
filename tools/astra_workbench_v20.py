@@ -8377,7 +8377,7 @@ class AstraWorkbench:
         if status_path is None:
             out: dict[str, Any] = {
                 "schema": "astra_exec_status@1.0.0",
-                "contract_version": "live-exec-behavior@1.2.0",
+                "contract_version": "live-exec-behavior@1.3.0",
                 "cockpit_mode": "READ_ONLY",
                 "mode": "SHADOW_ONLY",
                 "writes_enabled": False,
@@ -8402,7 +8402,7 @@ class AstraWorkbench:
         elif not status_path.is_file():
             out = {
                 "schema": "astra_exec_status@1.0.0",
-                "contract_version": "live-exec-behavior@1.2.0",
+                "contract_version": "live-exec-behavior@1.3.0",
                 "cockpit_mode": "READ_ONLY",
                 "mode": "SHADOW_ONLY",
                 "writes_enabled": False,
@@ -8432,7 +8432,7 @@ class AstraWorkbench:
             except (OSError, ValueError, json.JSONDecodeError) as exc:
                 out = {
                     "schema": "astra_exec_status@1.0.0",
-                    "contract_version": "live-exec-behavior@1.2.0",
+                    "contract_version": "live-exec-behavior@1.3.0",
                     "cockpit_mode": "READ_ONLY",
                     "mode": "SHADOW_ONLY",
                     "writes_enabled": False,

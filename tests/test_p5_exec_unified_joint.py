@@ -164,17 +164,23 @@ def _make_real_p5_accept(
     return wb, d_obj, arch, dos, hand_dir, ep_dir, cond, clk, sync_fn, hand_id
 
 
+def _emit_native_m1(d, ep_dir, at_ms):
+    frozen = dossier.read(ep_dir / "condition.json")
+    tick = frozen["check_clock"]["first_at_ms"]
+    assert tick <= at_ms
+    contract = frozen["contract"]
+    price = contract["short_strike_usd"] + (-1 if contract["side"] == "put" else 1)
+    path = {"expiry_ms": contract["expiry_ms"], "index_name": "btc_usd",
+            "points": [[t, price] for t in range((frozen["entry_at_ms"] // 60_000 + 1) * 60_000, tick + 1, 60_000)]}
+    ev = d.check(ep_dir, path, tick, available=at_ms)
+    assert ev["kind"] == "CONDITION_TRIGGERED"
+    return ev
+
+
 def _seed_m1_trigger(wb: Any, d: dossier.Dossiers, ep_dir: Path, clock: list[int], sync_aux: Any) -> None:
     sync_aux()
     wb.refresh(now_ms=clock[0], record_daily=False)
-    d.event(
-        ep_dir,
-        dossier.identity("chk_joint", clock[0] - 1_000),
-        "CONDITION_TRIGGERED",
-        {"result": {"status": "triggered", "rule": "entry_not_returned", "breach_usd": 58_900.0}},
-        observed=clock[0] - 1_000,
-        available=clock[0],
-    )
+    _emit_native_m1(d, ep_dir, clock[0])
     if (ep_dir / "trigger_state.json").is_file():
         ts_doc = dossier.read(ep_dir / "trigger_state.json")
         ts_doc["dispatched_signatures"] = {}
@@ -406,8 +412,8 @@ def test_u2_landing1_sync_open_cli_and_direct_parity_with_live_context_and_budge
                 sh_budget.reserve(1, role="exhaust_shadow_test")
             assert sh_budget.snapshot()["http_calls_used"] == 15
 
-            clk[0] = venue.server_time_ms + 30_000
-            venue.advance_time(30_000)
+            clk[0] = max(venue.server_time_ms + 30_000, dossier.read(ep_dir / "condition.json")["check_clock"]["first_at_ms"] + 60_000)
+            venue.set_server_time(clk[0])
             exec_p2._refresh_books(venue, short_inst, long_inst)
             coord.run_tick(now_ms=venue.server_time_ms)
             coord.handle_health_fresh(now_ms=venue.server_time_ms)
@@ -460,7 +466,7 @@ def test_u2_landing1_sync_open_cli_and_direct_parity_with_live_context_and_budge
             exec_p2._drive(coord, venue, short_inst, long_inst, n=8, dt_ms=500)
             ep_done = st.get_episode(ep_tp.episode_id)
             assert ep_done is not None and ep_done.phase == contracts.LifecyclePhase.CASHFLOW_SETTLED
-            assert ep_done.exit_latch_reason == "AI_REVOKE"
+            assert ep_done.exit_latch_reason == "M1_MECHANICAL"
 
             hr = rows[0]["hold_review"]
             results_by_mode[mode] = {
@@ -576,8 +582,8 @@ def test_u3_landing2_corrupt_sibling_sorting_isolation_in_sync_open_and_exec(
         assert not hasattr(coord_empty, "_cached_contracts")
 
         # Run real P5 CLI `sync-open --check-due --review` WITH all 3 corrupt siblings present!
-        clk[0] = venue.server_time_ms + 30_000
-        venue.advance_time(30_000)
+        clk[0] = max(venue.server_time_ms + 30_000, dossier.read(ep_dir / "condition.json")["check_clock"]["first_at_ms"] + 60_000)
+        venue.set_server_time(clk[0])
         exec_p2._refresh_books(venue, short_inst, long_inst)
         _seed_m1_trigger(wb, d, ep_dir, clk, sync_fn)
         with serving(wb) as wb_url, p5_e2e._sse_mock_server(
@@ -611,7 +617,7 @@ def test_u3_landing2_corrupt_sibling_sorting_isolation_in_sync_open_and_exec(
         # Open execution position unwinds via AI_REVOKE; empty unarmed->armed coordinator refuses to open!
         exec_p2._drive(coord, venue, short_inst, long_inst, n=8, dt_ms=500)
         ep_done = st.get_episode(ep_open.episode_id)
-        assert ep_done is not None and ep_done.phase == contracts.LifecyclePhase.CASHFLOW_SETTLED and ep_done.exit_latch_reason == "AI_REVOKE"
+        assert ep_done is not None and ep_done.phase == contracts.LifecyclePhase.CASHFLOW_SETTLED and ep_done.exit_latch_reason == "M1_MECHANICAL"
 
         coord_empty.handle_capital_policy(
             {"entry_armed": True, "budget_cap_btc": "0.50", "max_qty_btc": "0.2", "operator": "u3_op"},
@@ -755,8 +761,8 @@ def test_u4_landing3_zero_short_liability_residual_hold_never_consumes_live_budg
 
         # Trigger a hold review via `sync_open(..., exec_status_path=st_path, live_budget_path=live_ledger)`:
         # Must NOT touch `live_ledger` (0 calls); runs on shadow ledger instead!
-        clk[0] = venue.server_time_ms + 30_000
-        venue.advance_time(30_000)
+        clk[0] = max(venue.server_time_ms + 30_000, dossier.read(ep_dir / "condition.json")["check_clock"]["first_at_ms"] + 60_000)
+        venue.set_server_time(clk[0])
         rows = _emit_real_p5_sync_open_review(
             wb, d, ep_dir, arch, clk, sync_fn,
             reply_text=HOLD_REPLY_TEXT,
@@ -796,8 +802,8 @@ def test_u5_revoke_expiry_blocking_and_ep_filled_convergence(
         def _slow_f1(si: str, li: str, *, need_tx_logs: bool = True) -> contracts.ExchangeFacts:
             if si and li and not done_1["v"]:
                 done_1["v"] = True
-                clk_1[0] += 25_000
-                venue_1.advance_time(15_000)
+                clk_1[0] = dossier.read(ep_1 / "condition.json")["check_clock"]["first_at_ms"] + 60_000
+                venue_1.set_server_time(clk_1[0])
                 exec_p2._refresh_books(venue_1, si, li)
                 _emit_real_p5_sync_open_review(wb_1, d_1, ep_1, arch_1, clk_1, sync_1)
             return orig_f1(si, li, need_tx_logs=need_tx_logs)
@@ -837,7 +843,7 @@ def test_u5_revoke_expiry_blocking_and_ep_filled_convergence(
     wb_3, d_3, arch_3, dos_3, _h3, ep_3, cond_3, clk_3, sync_3, _hid3 = _make_real_p5_accept(
         tmp_path / "c3", monkeypatch, slot_0=slot_0, accept_put=accept_put, tag="u5c"
     )
-    venue_3 = _new_venue_from_p5_contract(cond_3, now_ms=clk_3[0] + 5_000, spot_usd=spot)
+    venue_3 = _new_venue_from_p5_contract(cond_3, now_ms=dossier.read(ep_3 / "condition.json")["check_clock"]["first_at_ms"] + 60_000, spot_usd=spot)
     st_3, _adp_3, coord_3 = _new_armed_coord(tmp_path / "x3", venue_3, dos_3)
     try:
         orig_p3, done_3 = st_3.apply_episode_patch, {"v": False}
@@ -864,7 +870,7 @@ def test_u5_revoke_expiry_blocking_and_ep_filled_convergence(
         tmp_path / "c4", monkeypatch, slot_0=slot_0, accept_put=accept_put, tag="u5d"
     )
     short_inst, long_inst = str(cond_4["short_instrument"]), str(cond_4["long_instrument"])
-    venue_4 = _new_venue_from_p5_contract(cond_4, now_ms=clk_4[0] + 5_000, spot_usd=spot)
+    venue_4 = _new_venue_from_p5_contract(cond_4, now_ms=dossier.read(ep_4 / "condition.json")["check_clock"]["first_at_ms"] + 60_000, spot_usd=spot)
     st_4, adp_4, coord_4 = _new_armed_coord(tmp_path / "x4", venue_4, dos_4, qty_btc="0.2", slice_btc="0.2")
     try:
         orig_s4, done_4 = adp_4.submit_order, {"v": False}
@@ -1188,9 +1194,10 @@ def test_u7_live_cutover_revoke_unwind_and_once_only_archive(
         assert _venue_pos_map(venue) == {short_inst: D("-0.2"), long_inst: D("0.2")}
 
         # Emit LIVE AI_REVOKE: ZERO SIMULATED_ORDER, SHADOW_ACTION, SHADOW_EXITED, shadow_exit.json, terminal.json, revoke_quote.json
-        clk[0] = venue.server_time_ms + 5_000
-        venue.advance_time(5_000)
+        clk[0] = max(venue.server_time_ms + 5_000, dossier.read(ep_dir / "condition.json")["check_clock"]["first_at_ms"] + 60_000)
+        venue.set_server_time(clk[0])
         exec_p2._refresh_books(venue, short_inst, long_inst)
+        coord.run_tick(now_ms=venue.server_time_ms)
         rows_rev = _emit_real_p5_sync_open_review(
             wb, d_obj, ep_dir, arch, clk, sync_fn,
             reply_text=REVOKE_REPLY_TEXT,
@@ -1220,7 +1227,7 @@ def test_u7_live_cutover_revoke_unwind_and_once_only_archive(
         assert not (hand_dir / "tracking" / "shadow_exit.json").exists()
         assert not (hand_dir / "tracking" / "terminal.json").exists()
 
-        # Coordinator sees AI_REVOKE and unwinds TP -> RX -> LX -> CASHFLOW_SETTLED
+        # Native M1 unwinds TP -> RX -> LX -> CASHFLOW_SETTLED
         exec_p2._drive(coord, venue, short_inst, long_inst, n=10, dt_ms=1_500)
         ep_end = st.get_episode(ep.episode_id)
         assert ep_end is not None and ep_end.phase == contracts.LifecyclePhase.CASHFLOW_SETTLED
@@ -1247,12 +1254,14 @@ def test_u7_live_cutover_revoke_unwind_and_once_only_archive(
             live_rec = dossier.read(live_file)
             assert live_rec["schema"] == "live_execution_archive@1"
             assert live_rec["exec_episode_id"] == ep.episode_id
+            assert live_rec["actual_exit_reason"] == "M1_MECHANICAL_EXIT"
             assert len(stop_calls) == 1
 
             mgmt_sum = tracking.episode_management_summary(dos, hand_dir.parent.parent.name, hand_id)
             assert mgmt_sum is not None and mgmt_sum["live_execution_archive"]["exec_episode_id"] == ep.episode_id
             arch_ev = dossier.read(ep_dir / "events" / f"live_archive_{ep.episode_id}.json")
             assert arch_ev["kind"] == "LIVE_EXECUTION_ARCHIVED"
+            assert arch_ev["body"]["actual_exit_reason"] == "M1_MECHANICAL_EXIT"
             assert "实盘执行归档" in tracking._event_projection(arch_ev)["summary"]
 
             # Second sync_open is strictly once-only (no duplicate archive writes, no extra stop)

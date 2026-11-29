@@ -1614,8 +1614,8 @@ def test_hold_orphan_ignores_superseded_dispatch_and_recovers_non_auto_revoke(tm
             {'metrics': {'asof_ms': now3[0] - 2 * M, 'spot_usd': 103_200.0, 'short_distance_pct': -0.19, 'flow_ready': False}},
             {'metrics': {'asof_ms': now3[0] - M, 'spot_usd': 103_400.0, 'short_distance_pct': -0.39, 'flow_ready': False}},
         ]
-        d3.event(ep3, dossier.identity('chk', now3[0] - M), 'CONDITION_TRIGGERED',
-                 dict(result={'rule': 'entry_not_returned'}), observed=now3[0] - M, available=now3[0])
+        from test_p5_exec_unified_joint import _emit_native_m1
+        _emit_native_m1(d3, ep3, now3[0])
         started_lv = now3[0]
         now3[0] = started_lv + 30 * M
         lv_rev_id = 'rev_' + '55ee66ff' * 3
@@ -1986,15 +1986,9 @@ def test_is_live_production_mode_and_sync_live_suppression(tmp_path, monkeypatch
     with serving(wb) as base:
         rec = tracking.link(d, hand, post(base, wb), RULE)
     ep = hand.parent.parent / 'episodes' / rec['origin']['dossier_episode_id']
-    now[0] += 50
-    d.event(
-        ep,
-        dossier.identity('chk_live_sup', now[0]),
-        'CONDITION_TRIGGERED',
-        {'result': {'status': 'triggered', 'rule': 'entry_not_returned'}},
-        observed=now[0],
-        available=now[0],
-    )
+    from test_p5_exec_unified_joint import _emit_native_m1
+    now[0] += 5 * M
+    _emit_native_m1(d, ep, now[0])
     rev_id = 'rev_' + 'aa11bb22' * 3
     rev_dec = {
         'review_id': rev_id, 'status': 'VALID', 'verdict': 'REVOKE',
