@@ -45,6 +45,7 @@ MODEL_REQUEST_SCHEMA = "astra_player_model_request@1.0"
 INITIAL_SYSTEM_PROMPT_VERSION = "player_initial_system@1.0"
 CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION = "player_initial_system@1.1-candidate"
 P5_CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION = "player_initial_system@1.2-p5-candidate"
+P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT_VERSION = "player_initial_system@1.3-p5-native-types"
 INITIAL_SYSTEM_PROMPT = (
     "你是承保影子牌手。请完整阅读冻结牌面并用中文作答。\n"
     "【核心术语公理】\n"
@@ -108,17 +109,26 @@ P5_CANDIDATE_INITIAL_SYSTEM_PROMPT = (
     "`historical_facts`、`accepted_conditions`、`confirmation_excerpt`（均完整逐字复制自正文）；"
     "若 `depends_on_ard` 为 `true`，须在 `condition_plan` 内逐字提供 `ard_responsibility_meaning` 与 `ard_review_on`。"
 )
+P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT = P5_CANDIDATE_INITIAL_SYSTEM_PROMPT + (
+    '\n7. ANNOTATION_JSON 必须使用原生 JSON 类型。数字和布尔值不得加引号。'
+    '仅示例固定字段（其余正文摘录与机械规则字段仍按上述要求填写）：'
+    '{"depends_on_ard":false,"condition_plan":{"check_interval_ms":300000,"require_outside_at_t0":true}}。'
+)
+
 INITIAL_SYSTEM_PROMPTS = {
     INITIAL_SYSTEM_PROMPT_VERSION: INITIAL_SYSTEM_PROMPT,
     CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION: CANDIDATE_INITIAL_SYSTEM_PROMPT,
     P5_CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION: P5_CANDIDATE_INITIAL_SYSTEM_PROMPT,
+    P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT_VERSION: P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT,
 }
 CANDIDATE_STRICT_PROMPT_VERSIONS = frozenset({
     CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION,
     P5_CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION,
+    P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT_VERSION,
 })
 P5_STRICT_PROMPT_VERSIONS = frozenset({
     P5_CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION,
+    P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT_VERSION,
 })
 HOLD_REVIEW_SYSTEM_PROMPT_VERSION = "player_hold_system@1.0"
 HOLD_REVIEW_SYSTEM_PROMPT = "你是中性回路影子持仓复核 AI。只可基于增量牌面输出 HOLD、REVOKE 或 UNKNOWN，严禁改选 Put/Call，严禁推翻已触发的 CONDITION_TRIGGERED。"
@@ -504,27 +514,67 @@ def _strip_json_trailing_commas(payload_text: str) -> str:
     return "".join(out)
 
 
-def _loads_json_object_with_minimal_repair(payload_text: str) -> tuple[dict[str, Any], list[str]]:
+def _reject_conflicting_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj and json.dumps(obj[key], sort_keys=True) != json.dumps(value, sort_keys=True):
+            raise ValueError(f"conflicting duplicate JSON field: {key}")
+        obj[key] = value
+    return obj
+
+
+def _loads_json_object_with_minimal_repair(
+    payload_text: str, *, strict_object: bool = False,
+) -> tuple[dict[str, Any], list[str]]:
+    hook = _reject_conflicting_json_keys if strict_object else None
     repairs: list[str] = []
     try:
-        parsed = json.loads(payload_text)
+        parsed = json.loads(payload_text, object_pairs_hook=hook)
     except json.JSONDecodeError:
         cleaned = _strip_json_trailing_commas(payload_text)
         if cleaned == payload_text:
             raise
-        parsed = json.loads(cleaned)
+        parsed = json.loads(cleaned, object_pairs_hook=hook)
         repairs.append("annotation_json_trailing_comma_repaired")
     if not isinstance(parsed, dict):
         raise ValueError("structured JSON block must be an object")
     return parsed, repairs
 
 
-def _split_tagged_json_with_repairs(text: str, tag_name: str) -> tuple[str, dict[str, Any], list[str]]:
+def _split_tagged_json_with_repairs(
+    text: str, tag_name: str, *, strict_object: bool = False,
+) -> tuple[str, dict[str, Any], list[str]]:
     repairs: list[str] = []
     tag_prefix = tag_name.split("_", 1)[0]
     tag_label = tag_prefix.lower()
     pattern = re.compile(rf"<{re.escape(tag_name)}>\s*([\s\S]*?)\s*</{re.escape(tag_name)}>", re.IGNORECASE)
     matches = list(pattern.finditer(text))
+    open_matches = list(re.finditer(rf"<{re.escape(tag_name)}>", text, re.IGNORECASE))
+    if strict_object and len(open_matches) > 1:
+        raise ValueError(f"multiple {tag_name} objects")
+    fence_pattern = re.compile(r"\x60{3}json\s*([\s\S]*?)\s*\x60{3}", re.IGNORECASE)
+
+    def reject_additional_decision(fragment: str, *, after_object: bool = False) -> None:
+        if not strict_object:
+            return
+        if fence_pattern.search(fragment) or re.search(r"(?m)^[ \t]*\{", fragment) or (
+            after_object and re.search(r"(?im)^[ \t]*#{1,6}[ \t]+(?:Accept|Reject|Unknown)\b", fragment)
+        ):
+            raise ValueError(f"additional decision around {tag_name}")
+        # Apply the same trailing-comma repair when recognizing an additional inline object.
+        fragment = _strip_json_trailing_commas(fragment)
+        decoder = json.JSONDecoder()
+        for start in re.finditer(r'\{\s*"', fragment):
+            try:
+                extra, _ = decoder.raw_decode(fragment, start.start())
+            except json.JSONDecodeError:
+                continue
+            if isinstance(extra, dict) and not extra.keys().isdisjoint(
+                {"depends_on_ard", "condition_plan", "put", "call", "comparison", "put_counter", "call_counter",
+                 "decision", "action"}
+            ):
+                raise ValueError(f"additional decision object around {tag_name}")
+
     if matches:
         match = matches[-1]
         public_text = text[:match.start()].rstrip()
@@ -532,10 +582,11 @@ def _split_tagged_json_with_repairs(text: str, tag_name: str) -> tuple[str, dict
         payload_text = _strip_code_fence(raw_inner)
         if payload_text != raw_inner:
             repairs.append(f"{tag_label}_code_fence_stripped")
-        if text[match.end():].strip():
+        trailing = text[match.end():].strip()
+        if trailing:
+            reject_additional_decision(trailing, after_object=True)
             repairs.append(f"trailing_text_after_{tag_label}_tag_ignored")
     else:
-        open_matches = list(re.finditer(rf"<{re.escape(tag_name)}>", text, re.IGNORECASE))
         if open_matches:
             open_match = open_matches[-1]
             public_text = text[:open_match.start()].rstrip()
@@ -550,16 +601,21 @@ def _split_tagged_json_with_repairs(text: str, tag_name: str) -> tuple[str, dict
             open_repairs = [f"{tag_label}_closing_tag_repaired"]
             if payload_text != tail_no_close:
                 open_repairs.append(f"{tag_label}_code_fence_stripped")
-            parsed, json_repairs = _loads_json_object_with_minimal_repair(payload_text)
+            reject_additional_decision(public_text)
+            parsed, json_repairs = _loads_json_object_with_minimal_repair(payload_text, strict_object=strict_object)
             return public_text, parsed, [*open_repairs, *json_repairs]
-        fence_matches = list(re.finditer(r"```json\s*([\s\S]*?)\s*```", text, re.IGNORECASE))
+        fence_matches = list(fence_pattern.finditer(text))
         if not fence_matches:
             raise ValueError(f"missing {tag_name} or trailing json block")
+        if strict_object and len(fence_matches) > 1:
+            raise ValueError("multiple fenced JSON objects")
         fence_match = fence_matches[-1]
+        reject_additional_decision(text[fence_match.end():], after_object=True)
         public_text = text[:fence_match.start()].rstrip()
         payload_text = fence_match.group(1).strip()
         repairs.append(f"{tag_label}_fenced_json_fallback")
-    parsed, json_repairs = _loads_json_object_with_minimal_repair(payload_text)
+    reject_additional_decision(public_text)
+    parsed, json_repairs = _loads_json_object_with_minimal_repair(payload_text, strict_object=strict_object)
     repairs.extend(json_repairs)
     return public_text, parsed, repairs
 
@@ -697,11 +753,13 @@ def build_initial_request_payload(
     p0_profile = getattr(dossier.player, "INPUT_PROFILE_P0_STRICT", "p0_strict@1")
     legacy_profile = getattr(dossier.player, "INPUT_PROFILE_LEGACY", "legacy_v1")
     supported_profiles = getattr(dossier.player, "SUPPORTED_INPUT_PROFILES", (legacy_profile, p0_profile))
+    if prompt_version == P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT_VERSION and input_profile not in (None, p0_profile):
+        raise ValueError("P5 native-types prompt requires p0_strict@1")
     if input_profile is not None:
         if input_profile not in supported_profiles:
             raise ValueError(f"unsupported input_profile: {input_profile!r}")
         eff_input_profile: str | None = input_profile
-    elif prompt_version == P5_CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION:
+    elif prompt_version in P5_STRICT_PROMPT_VERSIONS:
         eff_input_profile = p0_profile
     else:
         eff_input_profile = None
@@ -1603,34 +1661,11 @@ def parse_initial_reply(
         must_require_outside = effective_strict
     eff_contracts = contracts if contracts is not None else (req_payload.get("metadata") or {}).get("contract_pair")
 
-    public_text, payload, format_repairs = _split_tagged_json_with_repairs(llm_result["text"], "ANNOTATION_JSON")
-    if not public_text.strip():
-        raise ValueError("empty public decision text")
-    raw_bytes = (public_text + "\n").encode("utf-8")
-    lossless_repairs: list[dict[str, Any]] = [{"kind": kind} for kind in format_repairs]
-    section_occurrences = dossier.extract_labeled_section_occurrences(public_text) if effective_strict else {}
-
-    available_sides = _available_sides_from_contracts(eff_contracts)
-    if available_sides == {"put"}:
-        excerpt_keys = ("put", "comparison", "put_counter")
-    elif available_sides == {"call"}:
-        excerpt_keys = ("call", "comparison", "call_counter")
-    else:
-        excerpt_keys = ("put", "call", "comparison", "put_counter", "call_counter")
-    annotation: dict[str, Any] = {"depends_on_ard": payload.get("depends_on_ard")}
-    for k in excerpt_keys:
-        val_k = payload.get(k)
-        if effective_strict:
-            val_k, rep_k, _ = _resolve_excerpt_from_prose(
-                val_k,
-                public_text,
-                expected_section=k,
-                section_occurrences=section_occurrences,
-                allow_keep_on_section_conflict=True,
-            )
-            if rep_k is not None:
-                lossless_repairs.append(rep_k)
-        annotation[k] = val_k
+    is_p5 = prompt_ver in P5_STRICT_PROMPT_VERSIONS
+    public_text = ""
+    raw_bytes = b""
+    annotation: dict[str, Any] = {}
+    lossless_repairs: list[dict[str, Any]] = []
 
     def _raise_strict_contract_precheck(
         err_code: str,
@@ -1653,6 +1688,7 @@ def parse_initial_reply(
                 "layer2_semantic_risk": {},
                 "c_audit": {},
                 "canonical_confirmation": None,
+                "lossless_repairs": list(lossless_repairs),
             }
             raise ContractValidationError(
                 message,
@@ -1668,6 +1704,80 @@ def parse_initial_reply(
             )
         raise ValueError(message)
 
+    if prompt_ver == P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT_VERSION:
+        for field, expected in (
+            ("input_profile", dossier.player.INPUT_PROFILE_P0_STRICT),
+            ("mechanical_contract_version", dossier.condition.MECHANICAL_CONTRACT_VERSION),
+        ):
+            actual = req_payload.get(field)
+            if actual != expected:
+                _raise_strict_contract_precheck(
+                    f"initial_request_{field}_mismatch",
+                    f"{field} got {actual!r} ({type(actual).__name__}), expected {expected!r}",
+                    audit_scope="PROMPT_VERSION_GATE",
+                )
+    if is_p5 and llm_result.get("finish_reason") == "length":
+        # Keep transport truncation on the existing bounded recovery policy.
+        raise ValueError("truncated initial reply (finish_reason=length)")
+    try:
+        public_text, payload, format_repairs = _split_tagged_json_with_repairs(
+            llm_result["text"], "ANNOTATION_JSON", strict_object=is_p5,
+        )
+        if not public_text.strip():
+            raise ValueError("empty public decision text")
+    except (KeyError, TypeError, ValueError) as exc:
+        if not is_p5:
+            raise
+        _raise_strict_contract_precheck(
+            "invalid_initial_annotation_json", str(exc), audit_scope="INITIAL_ANNOTATION_PRECHECK",
+        )
+    raw_bytes = (public_text + "\n").encode("utf-8")
+    lossless_repairs.extend({"kind": kind} for kind in format_repairs)
+    if is_p5:
+        equivalents = (
+            (payload, "depends_on_ard", "depends_on_ard", {"true": True, "false": False}),
+            (payload.get("condition_plan"), "check_interval_ms", "condition_plan.check_interval_ms", {"300000": 300_000}),
+            (payload.get("condition_plan"), "require_outside_at_t0", "condition_plan.require_outside_at_t0", {"true": True}),
+        )
+        for owner, key, field, accepted in equivalents:
+            before = owner.get(key) if isinstance(owner, dict) else None
+            if type(before) is str and before in accepted:
+                after = accepted[before]
+                owner[key] = after
+                lossless_repairs.append({
+                    "kind": "exact_json_scalar_representation",
+                    "field": field,
+                    "protocol_version": "p5_initial_scalar_repairs@1",
+                    "original_value": before,
+                    "original_type": "str",
+                    "normalized_value": after,
+                    "normalized_type": type(after).__name__,
+                })
+    section_occurrences = dossier.extract_labeled_section_occurrences(public_text) if effective_strict else {}
+
+    available_sides = _available_sides_from_contracts(eff_contracts)
+    if available_sides == {"put"}:
+        excerpt_keys = ("put", "comparison", "put_counter")
+    elif available_sides == {"call"}:
+        excerpt_keys = ("call", "comparison", "call_counter")
+    else:
+        excerpt_keys = ("put", "call", "comparison", "put_counter", "call_counter")
+    annotation["depends_on_ard"] = payload.get("depends_on_ard")
+    for k in excerpt_keys:
+        val_k = payload.get(k)
+        if effective_strict:
+            val_k, rep_k, _ = _resolve_excerpt_from_prose(
+                val_k,
+                public_text,
+                expected_section=k,
+                section_occurrences=section_occurrences,
+                allow_keep_on_section_conflict=True,
+            )
+            if rep_k is not None:
+                lossless_repairs.append(rep_k)
+        annotation[k] = val_k
+
+
     try:
         decision = dossier.parse(raw_bytes, annotation, available_sides=available_sides)
     except ValueError as parse_exc:
@@ -1678,6 +1788,8 @@ def parse_initial_reply(
             code = "invalid_or_ambiguous_decision_heading"
         elif "ARD dependence" in msg:
             code = "invalid_depends_on_ard_type"
+            val = annotation["depends_on_ard"]
+            msg = f"depends_on_ard got {val!r} ({type(val).__name__}), expected JSON boolean"
         else:
             code = "j1_annotation_excerpt_invalid"
         _raise_strict_contract_precheck(code, msg, audit_scope="INITIAL_ANNOTATION_PRECHECK")
@@ -1688,15 +1800,15 @@ def parse_initial_reply(
         if not isinstance(raw_plan, Mapping):
             _raise_strict_contract_precheck(
                 "missing_condition_plan",
-                "Accept decision requires condition_plan",
+                f"Accept decision requires condition_plan as a JSON object, got {type(raw_plan).__name__}",
                 audit_scope="ACCEPT_FULL_CONTRACT",
                 decision_obj=decision,
             )
         invalidation = raw_plan.get("invalidation")
-        if invalidation not in dossier.condition.RULES:
+        if not isinstance(invalidation, str) or invalidation not in dossier.condition.RULES:
             _raise_strict_contract_precheck(
                 f"unsupported_invalidation:{invalidation}",
-                "unsupported condition_plan.invalidation",
+                f"condition_plan.invalidation got {invalidation!r} ({type(invalidation).__name__}), expected one of {sorted(dossier.condition.RULES)}",
                 audit_scope="ACCEPT_FULL_CONTRACT",
                 decision_obj=decision,
             )
@@ -1704,7 +1816,7 @@ def parse_initial_reply(
         if isinstance(interval, bool) or not isinstance(interval, int) or not 0 < interval <= dossier.DAY or interval % dossier.MINUTE:
             _raise_strict_contract_precheck(
                 f"invalid_check_interval_ms:{interval}",
-                "condition_plan.check_interval_ms must be positive minute-aligned int",
+                f"condition_plan.check_interval_ms got {interval!r} ({type(interval).__name__}), expected a positive minute-aligned JSON integer",
                 audit_scope="ACCEPT_FULL_CONTRACT",
                 decision_obj=decision,
             )
@@ -1717,7 +1829,7 @@ def parse_initial_reply(
             if not isinstance(require_outside, bool):
                 _raise_strict_contract_precheck(
                     f"invalid_require_outside_at_t0:{require_outside!r}",
-                    "condition_plan.require_outside_at_t0 must be boolean",
+                    f"condition_plan.require_outside_at_t0 got {require_outside!r} ({type(require_outside).__name__}), expected JSON boolean",
                     audit_scope="ACCEPT_FULL_CONTRACT",
                     decision_obj=decision,
                     plan_obj=parsed_plan,
@@ -1801,7 +1913,18 @@ def parse_initial_reply(
         )
         parsed["contract_validation"] = contract_report
         if contract_report["status"] != "PASSED":
-            errs = ", ".join(contract_report["layer1_deterministic"]["blocking_errors"])
+            blocking_errors = contract_report["layer1_deterministic"]["blocking_errors"]
+            errs = ", ".join(blocking_errors)
+            if is_p5 and parsed_plan is not None:
+                fields = (
+                    ("clock_interval_not_5m:", "check_interval_ms", "JSON integer 300000"),
+                    ("t0_outside_guard_required:", "require_outside_at_t0", "JSON boolean true"),
+                )
+                for prefix, field, expected in fields:
+                    if any(err.startswith(prefix) for err in blocking_errors):
+                        actual = parsed_plan.get(field)
+                        actual_type = type(actual).__name__ if field in parsed_plan else "missing"
+                        errs += f"; condition_plan.{field} got {actual!r} ({actual_type}), expected {expected}"
             raise ContractValidationError(
                 f"contract_validation_failed ({contract_report['status']}): {errs}",
                 parsed_reply=parsed,

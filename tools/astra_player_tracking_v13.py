@@ -5460,7 +5460,7 @@ def _auto_deal(d, plan, archive_root, service, *, llm_config=None):
     p0_profile = getattr(dossier.player, 'INPUT_PROFILE_P0_STRICT', 'p0_strict@1')
     legacy_profile = getattr(dossier.player, 'INPUT_PROFILE_LEGACY', 'legacy_v1')
     input_profile = plan.get('input_profile') or (
-        p0_profile if prompt_version == review.P5_CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION else legacy_profile
+        p0_profile if prompt_version in review.P5_STRICT_PROMPT_VERSIONS else legacy_profile
     )
     supported_profiles = getattr(dossier.player, 'SUPPORTED_INPUT_PROFILES', (legacy_profile, p0_profile))
     if input_profile not in supported_profiles:
@@ -6062,7 +6062,7 @@ def _deal_hand(
     plan_cfg = exp.get('plan') if isinstance(exp.get('plan'), dict) else {}
     eff_prompt_version = prompt_version or plan_cfg.get('prompt_version') or review.INITIAL_SYSTEM_PROMPT_VERSION
     eff_input_profile = input_profile or meta.get('input_profile') or plan_cfg.get('input_profile') or (
-        p0_profile if eff_prompt_version == review.P5_CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION else legacy_profile
+        p0_profile if eff_prompt_version in review.P5_STRICT_PROMPT_VERSIONS else legacy_profile
     )
     req_input_profile = eff_input_profile if eff_input_profile != legacy_profile else None
     fb_target = _standby_model_target(cfg)
@@ -8341,7 +8341,7 @@ def prewarm(plan, archive, service, *, clock=dossier.now_ms, public=dossier.publ
     p0_profile = getattr(dossier.player, 'INPUT_PROFILE_P0_STRICT', 'p0_strict@1')
     legacy_profile = getattr(dossier.player, 'INPUT_PROFILE_LEGACY', 'legacy_v1')
     input_profile = plan.get('input_profile') or (
-        p0_profile if prompt_version == review.P5_CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION else legacy_profile
+        p0_profile if prompt_version in review.P5_STRICT_PROMPT_VERSIONS else legacy_profile
     )
     supported_profiles = getattr(dossier.player, 'SUPPORTED_INPUT_PROFILES', (legacy_profile, p0_profile))
     if input_profile not in supported_profiles:

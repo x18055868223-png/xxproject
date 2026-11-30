@@ -253,7 +253,7 @@ def run_deal_worker(
     p0_profile = getattr(dossier.player, "INPUT_PROFILE_P0_STRICT", "p0_strict@1")
     legacy_profile = getattr(dossier.player, "INPUT_PROFILE_LEGACY", "legacy_v1")
     input_profile = plan.get("input_profile") or (
-        p0_profile if prompt_version == tracking.review.P5_CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION else legacy_profile
+        p0_profile if prompt_version in tracking.review.P5_STRICT_PROMPT_VERSIONS else legacy_profile
     )
     cand_round = str(plan.get("candidate_round") or "r16")
     eff_clock = clock or dossier.now_ms

@@ -1673,7 +1673,11 @@ def test_p5_plan_promotion_cutover_and_formal_a_rollback(tmp_path, monkeypatch):
     assert v3_plan["plan_id"] == "daily_r16@3"
     assert v3_plan["supersedes"] == "daily_r16@2"
     assert v3_plan["research"] == dossier.RESEARCH
-    assert v3_plan["prompt_version"] == review.P5_CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION
+    assert v3_plan["prompt_version"] == review.P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT_VERSION
+    assert manifest["p5_release_candidate"]["prompt_version"] == v3_plan["prompt_version"]
+    assert manifest["p5_release_candidate"]["prompt_sha256"] == review.build_initial_request_payload(
+        "# test", prompt_version=v3_plan["prompt_version"],
+    )["system_sha256"]
     assert v3_plan["input_profile"] == player.INPUT_PROFILE_P0_STRICT
     assert v3_plan["mechanical_contract_version"] == condition.MECHANICAL_CONTRACT_VERSION
     assert v3_plan["execution_allowed"] is False
@@ -1707,7 +1711,7 @@ def test_p5_plan_promotion_cutover_and_formal_a_rollback(tmp_path, monkeypatch):
         clock=lambda: slot_day1 - 5 * M, public=lambda *a, **k: [],
     )
     assert warm_v3["state"] == "PREWARM"
-    assert warm_v3["prompt_version"] == "player_initial_system@1.2-p5-candidate"
+    assert warm_v3["prompt_version"] == review.P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT_VERSION
     assert warm_v3["input_profile"] == "p0_strict@1"
     assert warm_v3["mechanical_contract_version"] == "p2_strict@1"
 
@@ -1743,7 +1747,7 @@ def test_p5_plan_promotion_cutover_and_formal_a_rollback(tmp_path, monkeypatch):
     def transport(api_key, model, body, timeout, endpoint=None):
         sys_msg = body["messages"][0]["content"]
         seen_prompts.append(sys_msg)
-        reply_txt = p5_reject_text if sys_msg == review.P5_CANDIDATE_INITIAL_SYSTEM_PROMPT else legacy_reject_text
+        reply_txt = p5_reject_text if sys_msg == review.P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT else legacy_reject_text
         return {"choices": [{"message": {"content": reply_txt}, "finish_reason": "stop"}]}
 
     llm_cfg = {"transport": transport, "model": "deepseek-v4-pro"}
@@ -1776,10 +1780,10 @@ def test_p5_plan_promotion_cutover_and_formal_a_rollback(tmp_path, monkeypatch):
     req_day1 = dossier.read(next((hand_day1 / "responses").glob("*/request.json")))
     att_day1 = dossier.read(next((hand_day1 / "responses").glob("*/attempt.json")))
     ident_day1 = dossier.read(hand_day1 / "evidence" / "identity.json")
-    assert req_day1["prompt_version"] == "player_initial_system@1.2-p5-candidate"
+    assert req_day1["prompt_version"] == review.P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT_VERSION
     assert req_day1["input_profile"] == "p0_strict@1"
     assert req_day1["mechanical_contract_version"] == "p2_strict@1"
-    assert att_day1["prompt_version"] == "player_initial_system@1.2-p5-candidate"
+    assert att_day1["prompt_version"] == review.P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT_VERSION
     assert att_day1["input_profile"] == "p0_strict@1"
     assert att_day1["contract_validation_status"] == "PASSED"
     assert ident_day1["input_profile"] == "p0_strict@1"
@@ -1813,7 +1817,7 @@ def test_p5_plan_promotion_cutover_and_formal_a_rollback(tmp_path, monkeypatch):
 
     assert len(seen_prompts) == 3
     assert seen_prompts[0] == review.INITIAL_SYSTEM_PROMPT
-    assert seen_prompts[1] == review.P5_CANDIDATE_INITIAL_SYSTEM_PROMPT
+    assert seen_prompts[1] == review.P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT
     assert seen_prompts[2] == review.INITIAL_SYSTEM_PROMPT
 
     for hand_dir in (hand_day0, hand_day1, hand_day2):
@@ -2229,7 +2233,7 @@ def test_step1_daily_r16_v4_manual_import_late_and_parse_failed_cli(tmp_path, mo
             "astra_player_dossier_v1.py", "--root", str(root_v3), "response",
             "--expiry-ms", str(exp_v3), "--hand", h3.name, "--attempt", "cand_no_ann",
             "--status", "RECEIVED", "--raw", str(no_ann_file),
-            "--model", "deepseek-reasoner", "--prompt-version", review.P5_CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION,
+            "--model", "deepseek-reasoner", "--prompt-version", v3_plan["prompt_version"],
             "--requested-ms", str(slot_v3 + 2 * M + 1_000), "--decided-ms", str(slot_v3 + 2 * M + 5_000),
         ],
     )
@@ -2248,7 +2252,7 @@ def test_step1_daily_r16_v4_manual_import_late_and_parse_failed_cli(tmp_path, mo
             "astra_player_dossier_v1.py", "--root", str(root_v3), "response",
             "--expiry-ms", str(exp_v3), "--hand", h3.name, "--attempt", "cand_bad_json",
             "--status", "RECEIVED", "--raw", str(malformed_ann_file),
-            "--model", "deepseek-reasoner", "--prompt-version", review.P5_CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION,
+            "--model", "deepseek-reasoner", "--prompt-version", v3_plan["prompt_version"],
             "--requested-ms", str(slot_v3 + 2 * M + 1_000), "--decided-ms", str(slot_v3 + 2 * M + 5_000),
         ],
     )
@@ -2274,7 +2278,7 @@ def test_step1_daily_r16_v4_manual_import_late_and_parse_failed_cli(tmp_path, mo
             "astra_player_dossier_v1.py", "--root", str(root_v3), "response",
             "--expiry-ms", str(exp_late), "--hand", h3_late.name, "--attempt", "cand_late_cv",
             "--status", "RECEIVED", "--raw", str(bad_cand_file),
-            "--model", "deepseek-reasoner", "--prompt-version", review.P5_CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION,
+            "--model", "deepseek-reasoner", "--prompt-version", v3_plan["prompt_version"],
             "--requested-ms", str(slot_late + 2 * M + 1_000), "--decided-ms", str(late_now - 1_000),
         ],
     )
@@ -2377,7 +2381,7 @@ def test_step2_6311071c_live_readiness_and_pending_lock_p5_interop(tmp_path, mon
     req_stub = review.build_initial_request_payload(
         (hand / "evidence" / "input.md").read_text(encoding="utf-8"),
         contract_pair=c_pair, model="deepseek-reasoner",
-        prompt_version=review.P5_CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION,
+        prompt_version=plan_p5["prompt_version"],
         input_profile=player.INPUT_PROFILE_P0_STRICT, requested_at_ms=clk[0], fidelity="EXACT",
     )
     parsed = review.parse_initial_reply({"text": p5_raw, "model": "deepseek-reasoner"}, req_stub, contracts=c_pair)
@@ -2387,7 +2391,7 @@ def test_step2_6311071c_live_readiness_and_pending_lock_p5_interop(tmp_path, mon
         hand, "auto_p5_pending", "RECEIVED", parsed["raw_bytes"], parsed["annotation"],
         model="deepseek-reasoner", requested=req_ms, decided=clk[0], channel="API_AUTO",
         request_payload=req_stub, condition_plan=parsed["condition_plan"],
-        prompt_version=review.P5_CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION,
+        prompt_version=plan_p5["prompt_version"],
         system_sha256=req_stub["system_sha256"], input_profile=player.INPUT_PROFILE_P0_STRICT,
         contract_validation=parsed["contract_validation"],
     )
@@ -2465,7 +2469,7 @@ def test_step2_fault_injection_401_403_timeout_lost_receipt_budget_and_isolation
         att_i = dossier.read(next((hand_i / "responses").glob("*/attempt.json")))
         assert att_i["status"] == expected_status
         assert att_i["configuration"]["delivery_state"] == expected_delivery
-        assert att_i["prompt_version"] == review.P5_CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION
+        assert att_i["prompt_version"] == v3_plan["prompt_version"]
         # Second tick & recover_initial make 0 extra LLM calls
         tracking.auto_deal(d_i, plan_i, arch_dir, None, llm_config={"api_key": "k", "model": "deepseek-reasoner", "transport": err_tr, "retries": 0})
         tracking.recover_initial(d_i, None)
@@ -2721,3 +2725,121 @@ def test_single_source_prose_resolution_and_conflict_guards():
     assert any("condition_plan_excerpt_missing:confirmation_excerpt" in e for e in exc_nom.value.contract_validation["layer1_deterministic"]["blocking_errors"])
 
 
+
+@pytest.mark.parametrize("version", [
+    review.P5_CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION,
+    review.P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT_VERSION,
+])
+def test_p5_initial_exact_scalar_representations(version):
+    pairs = {"put": PUT_CONTRACT, "call": CALL_CONTRACT}
+    request = review.build_initial_request_payload(
+        "# u", contract_pair=pairs, model="fixture", prompt_version=version,
+    )
+    assert request["input_profile"] == "p0_strict@1"
+    assert request["mechanical_contract_version"] == "p2_strict@1"
+
+    def parse(text):
+        return review.parse_initial_reply({"text": text, "finish_reason": "stop"}, copy.deepcopy(request))
+
+    for side, ard in (("Put", False), ("Call", True)):
+        text = _build_valid_p5_reply(
+            action_header=f"## Accept / {side}", side=side.lower(), depends_on_ard=ard,
+            short_strike=63_000, long_strike=61_000, call_short_strike=65_500, call_long_strike=67_500,
+        )
+        body, obj = text.split("<ANNOTATION_JSON>")
+        data = json.loads(obj.split("</ANNOTATION_JSON>")[0])
+        canonical = parse(text)
+        assert not any(x["kind"] == "exact_json_scalar_representation" for x in canonical["lossless_repairs"])
+        for fields in (("check_interval_ms",), ("require_outside_at_t0",), ("check_interval_ms", "require_outside_at_t0")):
+            variant = copy.deepcopy(data)
+            variant["depends_on_ard"] = "true" if ard else "false"
+            for field in fields:
+                variant["condition_plan"][field] = str(variant["condition_plan"][field]).lower()
+            raw = json.dumps(variant, ensure_ascii=False)
+            result = parse(body + "<ANNOTATION_JSON>" + raw[:-1] + ",}</ANNOTATION_JSON>")
+            assert result["decision"] == canonical["decision"]
+            assert result["condition_plan"] == canonical["condition_plan"]
+            assert result["contract_validation"]["canonical_confirmation"] == canonical["contract_validation"]["canonical_confirmation"]
+            by_field = {x.get("field"): x for x in result["lossless_repairs"]}
+            assert by_field["depends_on_ard"]["normalized_value"] is ard
+            assert by_field["depends_on_ard"]["original_type"] == "str"
+            assert all(by_field["condition_plan." + f]["protocol_version"] == "p5_initial_scalar_repairs@1" for f in fields)
+            assert any(x["kind"] == "annotation_json_trailing_comma_repaired" for x in result["lossless_repairs"])
+
+    # Both versions inherit the existing formal default when the interval key is absent.
+    without_interval = text.replace('"check_interval_ms": 300000, ', '')
+    assert without_interval != text
+    defaulted = parse(without_interval)
+    assert defaulted["condition_plan"] == canonical["condition_plan"]
+    assert defaulted["lossless_repairs"] == canonical["lossless_repairs"]
+
+    for action in ("Reject", "Unknown"):
+        text = _build_valid_p5_reply(action_header=f"## {action}")
+        result = parse(text.replace('"depends_on_ard": false', '"depends_on_ard": "false"'))
+        assert result["decision"]["action"] == action
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("check_interval_ms", "300000 "),
+    ("check_interval_ms", "60000"),
+    ("check_interval_ms", 60_000),
+    ("check_interval_ms", 300000.0),
+    ("require_outside_at_t0", "false"),
+    ("require_outside_at_t0", False),
+    ("require_outside_at_t0", None),
+    ("invalidation", []),
+    ("invalidation", "entry_not_returned "),
+    ("depends_on_ard", "True"),
+    ("depends_on_ard", "1"),
+    ("depends_on_ard", 1),
+    ("depends_on_ard", "true"),
+])
+def test_p5_initial_rejects_non_equivalent_values(field, value):
+    text = _build_valid_p5_reply(call_short_strike=65_500, call_long_strike=67_500)
+    body, obj = text.split("<ANNOTATION_JSON>")
+    data = json.loads(obj.split("</ANNOTATION_JSON>")[0])
+    owner = data if field == "depends_on_ard" else data["condition_plan"]
+    if value is None:
+        del owner[field]
+    else:
+        owner[field] = value
+    request = review.build_initial_request_payload(
+        "# u", contract_pair={"put": PUT_CONTRACT, "call": CALL_CONTRACT}, model="fixture",
+        prompt_version=review.P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT_VERSION,
+    )
+    with pytest.raises(review.ContractValidationError) as err:
+        review.parse_initial_reply({"text": body + "<ANNOTATION_JSON>" + json.dumps(data) + "</ANNOTATION_JSON>"}, request)
+    assert err.value.contract_validation["status"] == "CONTRACT_FAILED"
+
+
+@pytest.mark.parametrize("version", [
+    review.P5_CANDIDATE_INITIAL_SYSTEM_PROMPT_VERSION,
+    review.P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT_VERSION,
+])
+def test_p5_initial_json_ambiguity_and_truncation(version):
+    text = _build_valid_p5_reply(call_short_strike=65_500, call_long_strike=67_500)
+    request = review.build_initial_request_payload(
+        "# u", contract_pair={"put": PUT_CONTRACT, "call": CALL_CONTRACT}, model="fixture",
+        prompt_version=version,
+    )
+    for bad in (
+        text.replace('"check_interval_ms": 300000', '"check_interval_ms": 60000, "check_interval_ms": 300000'),
+        text + '<ANNOTATION_JSON>{"depends_on_ard":true}</ANNOTATION_JSON>',
+        text + '\n{"depends_on_ard":true}',
+        text + '\n{"depends_on_ard":true,}',
+        text + 'Final annotation: {"depends_on_ard":true,}',
+        text + 'Final annotation: ' + chr(96) * 3 + 'json {"depends_on_ard":true}' + chr(96) * 3,
+        text + 'Final annotation: {"extra":"x","depends_on_ard":true}',
+        text.replace("<ANNOTATION_JSON>", '\n{"depends_on_ard":true}\n<ANNOTATION_JSON>'),
+        text.replace("<ANNOTATION_JSON>", "\n" + chr(96) * 3 + 'json\n{"depends_on_ard":true}\n'
+                     + chr(96) * 3 + "\n<ANNOTATION_JSON>"),
+        text.replace("<ANNOTATION_JSON>", "\n" + chr(96) * 3 + "json\n").replace(
+            "</ANNOTATION_JSON>", "\n" + chr(96) * 3
+        ) + "\n## Reject",
+        text.split("</ANNOTATION_JSON>")[0][:-5],
+    ):
+        with pytest.raises(review.ContractValidationError) as err:
+            review.parse_initial_reply({"text": bad, "finish_reason": "stop"}, copy.deepcopy(request))
+        assert err.value.contract_validation["layer1_deterministic"]["blocking_errors"] == ["invalid_initial_annotation_json"]
+    with pytest.raises(ValueError, match="truncated initial reply"):
+        review.parse_initial_reply({"text": text, "finish_reason": "length"}, request)

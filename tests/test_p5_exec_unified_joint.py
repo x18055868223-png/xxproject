@@ -1367,3 +1367,95 @@ def test_u7_live_tp_fill_expiry_and_skip_historical_hands(
     assert export_calls == []
     assert not (hand_c / "tracking" / "terminal.json").exists()
 
+
+def test_real_december_incident_to_coordinator(tmp_path, monkeypatch):
+    import hashlib
+    import os
+    import shutil
+
+    fixture_dir = os.environ.get("XXPROJECT_P5_INCIDENT_FIXTURE")
+    if not fixture_dir:
+        pytest.skip("set XXPROJECT_P5_INCIDENT_FIXTURE to the private frozen production evidence")
+    fixture = Path(fixture_dir)
+    raw = (fixture / "responses/response.full.raw").read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == "39b26db4af1cc6a1db40c8c6d53a32f2ba727a77982f6661d631cf8388255dc2"
+    exp = dossier.read(fixture / "evidence/expected.json")
+    receipt = dossier.read(fixture / "api_calls/reply.json")
+    request = dossier.read(fixture / "api_calls/request.json")
+    assert receipt["text"].encode() == raw
+    attempt = dossier.read(fixture / "responses/attempt.json")
+    assert attempt["status"] == "PARSE_FAILED"
+    src = dossier.read(fixture / "evidence/source.json")
+    clk = [request["requested_at_ms"]]
+    slot, expiry, spot = exp["scheduled_at_ms"], exp["expiry_ms"], 58_859.0
+    monkeypatch.setattr(p5_e2e, "_nov26_27nov26_chain",
+                        lambda: (slot, expiry, spot, src["instruments"], {59_500: 0.34, 61_500: 0.10}))
+    wb, arch, dos, _, _, _, _, sync_market = p5_e2e._setup_nov26_workbench_and_archive(
+        tmp_path, monkeypatch, clock=clk,
+    )
+    d = dossier.Dossiers(dos, clock=lambda: clk[0], require_reply_provenance=True)
+    dos_dir = d.path(expiry)
+    hand = dos_dir / "hands" / exp["hand_id"]
+    (hand / "evidence").mkdir(parents=True)
+    for name in ("input.md", "identity.json", "source.json"):
+        shutil.copyfile(fixture / "evidence" / name, hand / "evidence" / name)
+    shutil.copyfile(fixture / "manifest.json", dos_dir / "manifest.json")
+    # Exercise the terminal failed production receipt in a separate expired clone.
+    past = dossier.Dossiers(tmp_path / "expired-copy", clock=lambda: expiry + M, require_reply_provenance=True)
+    past_root = past.path(expiry)
+    past_hand = past_root / "hands" / hand.name
+    shutil.copytree(hand / "evidence", past_hand / "evidence")
+    shutil.copyfile(fixture / "manifest.json", past_root / "manifest.json")
+    shutil.copyfile(fixture / "evidence/expected.json", past_hand / "expected.json")
+    old_id = attempt["attempt_id"]
+    shutil.copytree(fixture / "api_calls", past_hand / "api_calls" / old_id)
+    shutil.copytree(fixture / "responses", past_hand / "responses" / old_id)
+    saved_attempt = past_hand / "responses" / old_id / "attempt.json"
+    before = saved_attempt.read_bytes()
+    stopped = tracking._deal_hand(past, past_hand, None, {}, recover_only=True)
+    assert stopped["status"] == "REPLY_WINDOW_CLOSED"
+    assert saved_attempt.read_bytes() == before
+    assert not (past_hand / "decision.json").exists()
+    assert not (past_hand / "tracking/request.json").exists()
+    historical = review.parse_initial_reply(receipt, request)
+    assert historical["contract_validation"]["status"] == "PASSED"
+    assert len(historical["lossless_repairs"]) == 2
+    plan = dict(exp["plan"], prompt_version=review.P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT_VERSION)
+    (hand / "expected.json").write_bytes(dossier.encode({**exp, "plan": plan}))
+    with serving(wb) as wb_url, p5_e2e._sse_mock_server(
+        lambda _i, _b: {"status": 200, "text": raw.decode(), "finish_reason": "stop"}
+    ) as (llm_ep, calls):
+        svc = post(wb_url, wb)
+        result = tracking._deal_hand(d, hand, svc, {
+            "api_key": "local-mock", "model": "fixture", "endpoint": llm_ep, "stream": True,
+        })
+        assert result["status"] == "VALID" and result["decision"] == "Accept", result
+        assert result["link"]["state"] in {"SHADOW_LOCK_CREATED", "SHADOW_LOCK_EXISTING"}, result
+        saved = list((hand / "responses").glob("*/response.full.raw"))
+        assert len(calls) == 1 and len(saved) == 1 and saved[0].read_bytes() == raw
+        persisted = dossier.read(saved[0].with_name("attempt.json"))
+        assert persisted["prompt_version"] == plan["prompt_version"]
+        assert persisted["contract_validation"]["status"] == "PASSED"
+        assert persisted["contract_validation"]["lossless_repairs"] == historical["lossless_repairs"]
+        assert tracking._deal_hand(d, hand, svc, {}, recover_only=True)["status"] == "ALREADY_DECIDED"
+        assert len(calls) == 1 and saved[0].read_bytes() == raw
+        link = dossier.read(hand / "tracking/link.json")
+        ep = dos_dir / "episodes" / link["origin"]["dossier_episode_id"]
+        frozen = dossier.read(ep / "condition.json")
+        assert frozen["check_clock"]["interval_ms"] == 300_000
+        assert frozen["prompt_version"] == plan["prompt_version"]
+        clk[0] = link["recorded_at_ms"] + 10 * M
+        sync_market()
+        wb.refresh(now_ms=clk[0], record_daily=False)
+        index_path = {"index_name": "btc_usd", "expiry_ms": expiry,
+                      "points": [[t, spot] for t in range((frozen["entry_at_ms"] // M + 1) * M, clk[0], M)]}
+        reval = tracking.revalidate_entry(d, hand, svc, archive_root=arch, index_path=index_path)
+        assert reval["state"] == "ENTRY_REVALIDATED", reval
+    venue = _new_venue_from_p5_contract(frozen["contract"], now_ms=clk[0], spot_usd=spot)
+    st, _adp, coordinator = _new_armed_coord(tmp_path / "exec", venue, dos, qty_btc="0.1", slice_btc="0.1")
+    try:
+        coordinator.run_tick(now_ms=clk[0])
+        assert st.get_latest_episode() is not None, coordinator._last_reject_reason
+        assert st.get_latest_episode().hand_id == hand.name
+    finally:
+        st.close()
