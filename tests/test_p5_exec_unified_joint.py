@@ -1368,7 +1368,14 @@ def test_u7_live_tp_fill_expiry_and_skip_historical_hands(
     assert not (hand_c / "tracking" / "terminal.json").exists()
 
 
-def test_real_december_incident_to_coordinator(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("container", "tail", "should_accept"), [
+    ("tag", "", True),
+    ("tag", "附注：上方结构化记录仅包含本手合同。", True),
+    ("tag", "Reject", False),
+    ("tag", "最终结论：Reject", False),
+    ("fence", "Accept / Call", False),
+], ids=["original", "harmless-control", "bare-reject", "labeled-reject", "fenced-opposite-side"])
+def test_real_december_incident_to_coordinator(tmp_path, monkeypatch, container, tail, should_accept):
     import hashlib
     import os
     import shutil
@@ -1422,23 +1429,53 @@ def test_real_december_incident_to_coordinator(tmp_path, monkeypatch):
     assert len(historical["lossless_repairs"]) == 2
     plan = dict(exp["plan"], prompt_version=review.P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT_VERSION)
     (hand / "expected.json").write_bytes(dossier.encode({**exp, "plan": plan}))
+    text = raw.decode()
+    if container == "fence":
+        text = text.replace("<ANNOTATION_JSON>", "```json").replace("</ANNOTATION_JSON>", "```")
+    if tail:
+        text = text.rstrip() + "\n" + tail + "\n"
     with serving(wb) as wb_url, p5_e2e._sse_mock_server(
-        lambda _i, _b: {"status": 200, "text": raw.decode(), "finish_reason": "stop"}
+        lambda _i, _b: {"status": 200, "text": text, "finish_reason": "stop"}
     ) as (llm_ep, calls):
         svc = post(wb_url, wb)
-        result = tracking._deal_hand(d, hand, svc, {
+        config = {
             "api_key": "local-mock", "model": "fixture", "endpoint": llm_ep, "stream": True,
-        })
+        }
+        result = tracking._deal_hand(d, hand, svc, config)
+        saved = list((hand / "responses").glob("*/response.full.raw"))
+        assert len(calls) == 1 and len(saved) == 1 and saved[0].read_bytes() == text.encode()
+        persisted = dossier.read(saved[0].with_name("attempt.json"))
+        if not should_accept:
+            assert result["status"] == "PARSE_FAILED", result
+            assert persisted["error_code"] == "CONTRACT_VALIDATION_FAILED"
+            assert persisted["contract_validation"]["layer1_deterministic"]["blocking_errors"] == [
+                "invalid_initial_annotation_json",
+            ]
+            tracking._deal_hand(d, hand, svc, config)
+            tracking.recover_initial(d, svc, llm_config=config, allow_post_window_retry=True)
+            assert len(calls) == 1 and saved[0].read_bytes() == text.encode()
+            assert not (hand / "decision.json").exists()
+            assert not (hand / "tracking/request.json").exists()
+            assert not (hand / "tracking/link.json").exists()
+            assert not list(dos_dir.glob("episodes/*/condition.json"))
+            pair = request["metadata"]["contract_pair"]
+            venue = _new_venue_from_p5_contract({**pair["put"], "side": "put"}, now_ms=clk[0], spot_usd=spot)
+            st, _adp, coordinator = _new_armed_coord(tmp_path / "exec", venue, dos, qty_btc="0.1", slice_btc="0.1")
+            try:
+                coordinator.run_tick(now_ms=clk[0])
+                assert st.get_latest_episode() is None
+                assert not venue.get_order_history()["orders"]
+            finally:
+                st.close()
+            return
         assert result["status"] == "VALID" and result["decision"] == "Accept", result
         assert result["link"]["state"] in {"SHADOW_LOCK_CREATED", "SHADOW_LOCK_EXISTING"}, result
-        saved = list((hand / "responses").glob("*/response.full.raw"))
-        assert len(calls) == 1 and len(saved) == 1 and saved[0].read_bytes() == raw
-        persisted = dossier.read(saved[0].with_name("attempt.json"))
         assert persisted["prompt_version"] == plan["prompt_version"]
         assert persisted["contract_validation"]["status"] == "PASSED"
-        assert persisted["contract_validation"]["lossless_repairs"] == historical["lossless_repairs"]
+        tail_repairs = [{"kind": "trailing_text_after_annotation_tag_ignored"}] if tail else []
+        assert persisted["contract_validation"]["lossless_repairs"] == tail_repairs + historical["lossless_repairs"]
         assert tracking._deal_hand(d, hand, svc, {}, recover_only=True)["status"] == "ALREADY_DECIDED"
-        assert len(calls) == 1 and saved[0].read_bytes() == raw
+        assert len(calls) == 1 and saved[0].read_bytes() == text.encode()
         link = dossier.read(hand / "tracking/link.json")
         ep = dos_dir / "episodes" / link["origin"]["dossier_episode_id"]
         frozen = dossier.read(ep / "condition.json")

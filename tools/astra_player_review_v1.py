@@ -557,9 +557,9 @@ def _split_tagged_json_with_repairs(
     def reject_additional_decision(fragment: str, *, after_object: bool = False) -> None:
         if not strict_object:
             return
-        if fence_pattern.search(fragment) or re.search(r"(?m)^[ \t]*\{", fragment) or (
-            after_object and re.search(r"(?im)^[ \t]*#{1,6}[ \t]+(?:Accept|Reject|Unknown)\b", fragment)
-        ):
+        if after_object and any(dossier.find_public_decision_lines(fragment, include_incomplete_markdown=True)):
+            raise ValueError(f"additional public decision after {tag_name}")
+        if fence_pattern.search(fragment) or re.search(r"(?m)^[ \t]*\{", fragment):
             raise ValueError(f"additional decision around {tag_name}")
         # Apply the same trailing-comma repair when recognizing an additional inline object.
         fragment = _strip_json_trailing_commas(fragment)

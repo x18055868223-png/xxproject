@@ -2101,16 +2101,36 @@ def _normalize_available_sides(available_sides):
     return sides
 
 
+_DECISION_ACTION = r'(Accept|Reject|Unknown)'
+_DECISION_LINE = (
+    r'^(?:(?:最终|当前)?(?:结论|决策|判断)\s*[：:]\s*)?'
+    + _DECISION_ACTION + r'(?:\s*[/／]\s*(Put|Call))?'
+)
+
+
+def find_public_decision_lines(text, *, include_incomplete_markdown=False):
+    """Recognize exact headings and fallback decision lines using the Dossier grammar."""
+    headings, fallback = [], []
+    for line in text.splitlines():
+        line = line.strip()
+        body = line.lstrip('#* ').rstrip('* ').strip()
+        if match := re.match(_DECISION_LINE + r'\s*[。.:：]?$', body, re.I):
+            found = headings
+        elif match := re.match(_DECISION_LINE + r'(?=$|[。：:.\s])', body, re.I):
+            found = fallback
+        else:
+            # Preserve the first-deal tail guard for malformed Markdown decisions.
+            if include_incomplete_markdown and (match := re.match(r'^#{1,6}[ \t]+' + _DECISION_ACTION + r'\b', line, re.I)):
+                fallback.append((match[1].title(), None))
+            continue
+        found.append((match[1].title(), match[2].lower() if match[2] else None))
+    return headings, fallback
+
+
 def parse(raw, annotation, *, available_sides=None):
     text = raw.decode('utf-8')
     allowed_sides = _normalize_available_sides(available_sides)
-    headings, fallback = [], []
-    for line in text.splitlines():
-        body = line.strip().lstrip('#* ').rstrip('* ').strip()
-        if match := re.match(r'^(?:(?:最终|当前)?(?:结论|决策|判断)\s*[：:]\s*)?(Accept|Reject|Unknown)(?:\s*[/／]\s*(Put|Call))?\s*[。.:：]?$', body, re.I):
-            headings.append((match[1].title(), match[2].lower() if match[2] else None))
-        elif match := re.match(r'^(?:(?:最终|当前)?(?:结论|决策|判断)\s*[：:]\s*)?(Accept|Reject|Unknown)(?:\s*[/／]\s*(Put|Call))?(?=$|[。：:.\s])', body, re.I):
-            fallback.append((match[1].title(), match[2].lower() if match[2] else None))
+    headings, fallback = find_public_decision_lines(text)
     approved = headings or fallback
     if len(set(approved)) != 1:
         raise ValueError('require one unambiguous public decision heading')

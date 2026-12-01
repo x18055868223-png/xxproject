@@ -2843,3 +2843,48 @@ def test_p5_initial_json_ambiguity_and_truncation(version):
         assert err.value.contract_validation["layer1_deterministic"]["blocking_errors"] == ["invalid_initial_annotation_json"]
     with pytest.raises(ValueError, match="truncated initial reply"):
         review.parse_initial_reply({"text": text, "finish_reason": "length"}, request)
+
+
+_FIRST_DECISIONS = ("Accept / Put", "Accept / Call", "Reject", "Unknown")
+
+
+@pytest.mark.parametrize("original", _FIRST_DECISIONS)
+@pytest.mark.parametrize("container", ("tag", "fence"))
+def test_p5_initial_rejects_conflicting_tail_decisions(original, container):
+    side = original.split(" / ")[-1].lower() if original.startswith("Accept") else "put"
+    text = _build_valid_p5_reply(
+        action_header=f"## {original}", side=side,
+        short_strike=63_000, long_strike=61_000,
+        call_short_strike=65_500, call_long_strike=67_500,
+    )
+    request = review.build_initial_request_payload(
+        "# u", contract_pair={"put": PUT_CONTRACT, "call": CALL_CONTRACT}, model="fixture",
+        prompt_version=review.P5_NATIVE_TYPES_INITIAL_SYSTEM_PROMPT_VERSION,
+    )
+
+    def parse(reply):
+        return review.parse_initial_reply({"text": reply, "finish_reason": "stop"}, copy.deepcopy(request))
+
+    canonical = parse(text)
+    if container == "fence":
+        text = text.replace("<ANNOTATION_JSON>", "```json").replace("</ANNOTATION_JSON>", "```")
+    control = parse(text + "\n附注：上方结构化记录仅包含本手合同。")
+    assert control["decision"] == canonical["decision"]
+    assert control["condition_plan"] == canonical["condition_plan"]
+    assert control["raw_bytes"] == canonical["raw_bytes"]
+
+    for conflicting in _FIRST_DECISIONS:
+        if conflicting == original:
+            continue
+        for expression in ("{}", "最终结论：{}", "## {}", "**当前决策: {}**", "{}：补充理由"):
+            for separator in ("\n", " "):
+                with pytest.raises(review.ContractValidationError) as err:
+                    parse(text.rstrip() + separator + expression.format(conflicting))
+                assert err.value.parsed_reply["decision"] is None
+                assert err.value.contract_validation["layer1_deterministic"]["blocking_errors"] == [
+                    "invalid_initial_annotation_json",
+                ]
+
+    for unresolved in ("Accept", "## Reject，补充理由", f"{original}\nAccept / Call\nReject"):
+        with pytest.raises(review.ContractValidationError, match="additional public decision"):
+            parse(text + "\n" + unresolved)
